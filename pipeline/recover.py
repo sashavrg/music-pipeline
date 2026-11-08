@@ -440,11 +440,35 @@ _TOKEN_STOPWORDS = {
     "music", "share", "shared", "albums", "discography",
 }
 
-def _tokens(s: str) -> set[str]:
+def _tokens(s: str, keep_numbers: bool = False) -> set[str]:
+    """Lower-cased word tokens. All-digit tokens (years, track numbers) are
+    dropped unless `keep_numbers`, which keeps 1-2 digit ones: those are part
+    of a title ('Drag-on Dragoon 3', 'Vol. 2') and tell sequels apart."""
     return {
         t for t in (_TOKEN_SPLIT_RE.split(s.lower()))
-        if t and t not in _TOKEN_STOPWORDS and not t.isdigit()
+        if t and t not in _TOKEN_STOPWORDS
+        and not (t.isdigit() and not (keep_numbers and len(t) <= 2))
     }
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+_TITLE_QUOTE_RE = re.compile(r"[「『（【《〈“]")
+
+
+def title_prefix_album(album: str) -> str:
+    """CJK album title cut off before its first quote bracket, or '' when the
+    fallback doesn't apply. Soulseek matches unspaced Japanese titles
+    verbatim, and a tail like '『歌』おうとする思考。' returns 0 responses even
+    when the album is shared: on 2026-11-05 'té - それは、鳴り響く世界から
+    現実的な音を『歌』おうとする思考。' found nothing, while the same title
+    cut before '『' found 10 peers."""
+    if not _CJK_RE.search(album):
+        return ""
+    m = _TITLE_QUOTE_RE.search(album)
+    if not m:
+        return ""
+    prefix = album[:m.start()].strip()
+    return prefix if len(prefix) >= 4 else ""
+
 
 def _folder_match_bonus(folder_dir: str, album_tokens: set[str], artist_tokens: set[str]) -> int:
     """Boost folders whose immediate-parent directory name overlaps with the
@@ -462,7 +486,7 @@ def _folder_match_bonus(folder_dir: str, album_tokens: set[str], artist_tokens: 
     """
     if not album_tokens and not artist_tokens:
         return 0
-    name_tokens = _tokens(PureWindowsPath(folder_dir).name)
+    name_tokens = _tokens(PureWindowsPath(folder_dir).name, keep_numbers=True)
     bonus = 0
     if album_tokens:
         album_overlap = len(album_tokens & name_tokens)
@@ -583,16 +607,16 @@ def _split_query(query: str, artist: str, album: str) -> tuple[set[str], set[str
     Callers can pass structured artist+album, OR a raw "artist album" /
     "artist - album" query string and we'll try to split it."""
     if album or artist:
-        return _tokens(album), _tokens(artist)
+        return _tokens(album, keep_numbers=True), _tokens(artist)
     if not query:
         return set(), set()
     # Fallback: try the "artist - album" convention
     if " - " in query:
         a, _, b = query.partition(" - ")
-        return _tokens(b), _tokens(a)
+        return _tokens(b, keep_numbers=True), _tokens(a)
     # No structure — treat whole thing as album tokens (better to over-weight
     # than to mis-attribute)
-    return _tokens(query), set()
+    return _tokens(query, keep_numbers=True), set()
 
 def find_best_folder(responses: list, query: str = "",
                       artist: str = "", album: str = "",

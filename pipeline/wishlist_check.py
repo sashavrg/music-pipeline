@@ -123,6 +123,18 @@ def main():
                     responses = None
 
         if not responses:
+            prefix = recover.title_prefix_album(album)
+            if prefix:
+                pq = f'{artist} {prefix}' if artist else prefix
+                pq = pq[:60].rsplit(' ', 1)[0] if len(pq) > 60 else pq
+                log(f'[TITLE-PREFIX] #{wid} query="{pq}"')
+                try:
+                    responses = recover.slskd_search(pq)
+                except Exception as e:
+                    log(f'[ERROR] title-prefix search failed for #{wid}: {e}', 'ERROR')
+                    responses = None
+
+        if not responses:
             log(f'[NO-RESULTS] #{wid} "{artist} - {album}"')
             no_results += 1
             pipeline_db.update_wishlist_attempt(wid, now)

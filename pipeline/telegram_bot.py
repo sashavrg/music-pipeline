@@ -567,6 +567,17 @@ def process_query(rec, artist: str, album: str, profile=None):
             if responses is None:
                 return False, f"Search error for: {label}"
 
+    # Title-prefix retry: a CJK title with a quote-bracket tail matches
+    # nothing as a whole, but its leading part does.
+    if not responses:
+        prefix = recover.title_prefix_album(album)
+        if prefix:
+            pq = _build_query(artist, prefix)
+            log(f"Title-prefix retry: '{query}' -> '{pq}'")
+            responses = recover.slskd_search(pq)
+            if responses is None:
+                return False, f"Search error for: {label}"
+
     # MusicBrainz retry: the bot's "{artist} {album}" query drops 0 results
     # on collab albums (e.g. user types 'Marvin Gaye - United' but Soulseek
     # only finds files credited to 'Marvin Gaye & Tammi Terrell'). Resolve
