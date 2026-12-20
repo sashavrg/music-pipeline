@@ -163,9 +163,9 @@ class TestBusyShield(unittest.TestCase):
         ret, rmain, prune = self._main({"journey live", "cool kids"})
         self.assertEqual(ret, 0)
         argv = rmain.call_args[0][0]
-        self.assertEqual(argv.count("--skip-dir"), 2)
-        self.assertIn("journey live", argv)
-        self.assertIn("cool kids", argv)
+        self.assertEqual(sum(a.startswith("--skip-dir=") for a in argv), 2)
+        self.assertIn("--skip-dir=journey live", argv)
+        self.assertIn("--skip-dir=cool kids", argv)
         # prune also receives the shield
         self.assertEqual(prune.call_args[0][2], {"journey live", "cool kids"})
 
@@ -179,7 +179,7 @@ class TestBusyShield(unittest.TestCase):
         ret, rmain, _ = self._main(set())
         self.assertEqual(ret, 0)
         rmain.assert_called_once()
-        self.assertNotIn("--skip-dir", rmain.call_args[0][0])
+        self.assertFalse(any(a.startswith("--skip-dir") for a in rmain.call_args[0][0]))
 
     def test_busy_dirs_helper_none_on_api_error(self):
         with mock.patch("pipeline.slskdq.busy_local_dirs",
@@ -340,8 +340,28 @@ class TestAudiobookRouting(unittest.TestCase):
             self.assertEqual(RI.main([]), 0)
         self.assertEqual(order, ["route", "gate"])
         argv = rmain.call_args[0][0]
-        self.assertIn("broken book", argv)
-        self.assertIn("active", argv)
+        self.assertIn("--skip-dir=broken book", argv)
+        self.assertIn("--skip-dir=active", argv)
+
+    def test_dash_named_folder_cannot_inject_an_option(self):
+        # a remote peer can name a folder "--execute" or "--db=/x"; it must
+        # reach reconcile's parser as a --skip-dir VALUE, never as an option
+        import argparse
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--skip-dir", action="append", default=[])
+        ap.add_argument("--db", default="real.db")
+        with mock.patch.object(RI, "setup_logging"), \
+             mock.patch.object(RI, "_ledger_poll", return_value=0), \
+             mock.patch.object(RI, "_busy_dirs", return_value={"--db=/evil"}), \
+             mock.patch.object(RI, "_prune_empty_dirs", return_value=0), \
+             mock.patch.object(RI, "_route_audiobooks", return_value=([], {"--execute"})), \
+             mock.patch.object(RI, "_read_summary", return_value={}), \
+             mock.patch.object(RI.reconcile, "main", return_value=0) as rmain:
+            RI.main([])
+        argv = [a for a in rmain.call_args[0][0] if a.startswith("--skip-dir")]
+        ns = ap.parse_args(argv)
+        self.assertEqual(sorted(ns.skip_dir), ["--db=/evil", "--execute"])
+        self.assertEqual(ns.db, "real.db")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ the folder. A false-positive silently disappears the album into
 /audiobooks (away from Plex/beets); a false-negative just means
 the user does what they did before — move it by hand.
 """
+import errno
+import os
 import re
 import shutil
 import time
@@ -169,9 +171,15 @@ _FOLDER_NOISE_RE = re.compile(
 )
 
 
+_MAX_NAME_BYTES = 200   # well under the 255-byte filename limit
+
+
 def _slug_safe(s: str) -> str:
     s = unicodedata.normalize('NFC', s).strip()
     s = re.sub(r'[\\/]+', ' ', s)
+    s = re.sub(r'[\x00-\x1f\x7f]', '', s)          # control chars / NUL
+    b = s.encode('utf-8')[:_MAX_NAME_BYTES]
+    s = b.decode('utf-8', 'ignore')                 # never split a code point
     return s.strip(' .') or 'Unknown'
 
 
@@ -201,6 +209,32 @@ def derive_author_title(folder: Path, infos: list[dict]) -> tuple[str, str]:
     return _slug_safe(author), _slug_safe(title)
 
 
+def _move_into_place(folder: Path, target: Path) -> None:
+    """Move folder to target so the library never sees a partial book.
+
+    Same filesystem: one os.rename (atomic). Across filesystems (the inbox
+    is on /mnt/scratch, the library on /mnt/storage) shutil.move would copy
+    file by file straight into the watched library, so a failed copy leaves
+    a half book that ABS imports, and every retry adds another. Instead copy
+    into a hidden staging dir next to the target (ABS ignores dot-dirs),
+    rename it into place, and only then delete the source. On any failure the
+    staging copy is removed and the source is left untouched."""
+    try:
+        os.rename(folder, target)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    staging = target.parent / f'.incoming-{os.getpid()}-{target.name}'[:_MAX_NAME_BYTES]
+    try:
+        shutil.copytree(folder, staging)
+        os.rename(staging, target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    shutil.rmtree(folder)
+
+
 def route_audiobook(folder: Path, audio_files: list[Path],
                     library_root: Path | None = None) -> Path:
     """Move `folder` into <library_root>/<author>/<title>/."""
@@ -213,7 +247,7 @@ def route_audiobook(folder: Path, audio_files: list[Path],
     target = dst_dir / title
     if target.exists():
         target = dst_dir / f'{title}__{time.strftime("%Y%m%d-%H%M%S")}'
-    shutil.move(str(folder), str(target))
+    _move_into_place(folder, target)
     # No explicit Audiobookshelf scan here: ABS's folder watcher already picks
     # the move up within seconds, and a scan fired at the same moment races
     # the watcher and adds the book TWICE (seen 2026-12-20, The Silmarillion).

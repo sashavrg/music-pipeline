@@ -353,7 +353,9 @@ def main(argv=None) -> int:
 
     argv = ["--inbox", "--execute", "--min-age-min", str(min_age), "--run-id", run_id]
     for name in sorted(set(busy) | route_failed):
-        argv += ["--skip-dir", name]
+        # one token: folder names come from remote peers, and a name starting
+        # with "-" passed as a separate token would be parsed as an option
+        argv.append(f"--skip-dir={name}")
     try:
         rc = reconcile.main(argv)
     except Exception as e:

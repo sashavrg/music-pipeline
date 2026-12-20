@@ -5,6 +5,7 @@ file-info dicts, so the suite runs without touching mutagen or the disk.
 Run: python3 -m unittest tests.test_audiobook
 """
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from pipeline import audiobook as ab
@@ -172,3 +173,74 @@ class AuthorOnlyTests(unittest.TestCase):
                   'album': 'The Silmarillion, Volume 2'}]
         self.assertEqual(ab.derive_author_title(Path('x'), infos),
                          ('J.R.R. Tolkien', 'The Silmarillion, Volume 2'))
+
+
+class MoveIntoPlaceTests(unittest.TestCase):
+    """The library must never hold a partial book, even across filesystems."""
+
+    def setUp(self):
+        import tempfile, shutil
+        self.tmp = Path(tempfile.mkdtemp(prefix='ab-move-'))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.src = self.tmp / 'inbox' / 'Book'
+        self.src.mkdir(parents=True)
+        for i in range(3):
+            (self.src / f'{i:02d}.flac').write_bytes(b'a' * 10)
+        self.lib = self.tmp / 'lib'
+        self.lib.mkdir()
+
+    def _exdev(self):
+        import errno, os
+        real = os.rename
+        calls = {'n': 0}
+        def rename(a, b):
+            calls['n'] += 1
+            if calls['n'] == 1:          # first call = the direct move attempt
+                raise OSError(errno.EXDEV, 'cross-device')
+            return real(a, b)
+        return mock.patch.object(ab.os, 'rename', side_effect=rename)
+
+    def test_same_filesystem_is_a_rename(self):
+        ab._move_into_place(self.src, self.lib / 'Book')
+        self.assertFalse(self.src.exists())
+        self.assertEqual(len(list((self.lib / 'Book').iterdir())), 3)
+
+    def test_cross_filesystem_copies_then_removes_source(self):
+        with self._exdev():
+            ab._move_into_place(self.src, self.lib / 'Book')
+        self.assertFalse(self.src.exists())
+        self.assertEqual(sorted(p.name for p in self.lib.iterdir()), ['Book'])
+        self.assertEqual(len(list((self.lib / 'Book').iterdir())), 3)
+
+    def test_failed_copy_leaves_no_partial_book_and_keeps_source(self):
+        def partial_copy(src, dst, **kw):
+            # copies one file, then the disk fills up
+            Path(dst).mkdir()
+            (Path(dst) / '00.flac').write_bytes(b'a' * 10)
+            raise OSError(28, 'No space left on device')
+        with self._exdev(), mock.patch.object(ab.shutil, 'copytree', side_effect=partial_copy):
+            with self.assertRaises(OSError):
+                ab._move_into_place(self.src, self.lib / 'Book')
+        self.assertEqual(list(self.lib.iterdir()), [])          # nothing visible, no staging
+        self.assertEqual(len(list(self.src.iterdir())), 3)      # source intact
+
+    def test_other_rename_errors_propagate(self):
+        import errno
+        with mock.patch.object(ab.os, 'rename',
+                               side_effect=OSError(errno.EACCES, 'denied')):
+            with self.assertRaises(OSError):
+                ab._move_into_place(self.src, self.lib / 'Book')
+        self.assertTrue(self.src.exists())
+
+
+class SlugSafeTests(unittest.TestCase):
+    def test_control_chars_and_separators_removed(self):
+        self.assertEqual(ab._slug_safe('Bad\x00Name\n/../x'), 'BadName .. x')
+
+    def test_dot_only_names_fall_back(self):
+        self.assertEqual(ab._slug_safe('..'), 'Unknown')
+
+    def test_long_names_capped_on_a_codepoint_boundary(self):
+        out = ab._slug_safe('é' * 300)
+        self.assertLessEqual(len(out.encode('utf-8')), ab._MAX_NAME_BYTES)
+        out.encode('utf-8')   # still valid UTF-8
