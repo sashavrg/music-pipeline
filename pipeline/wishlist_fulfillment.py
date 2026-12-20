@@ -29,6 +29,10 @@ import re
 import sqlite3
 import sys
 import unicodedata
+from collections import defaultdict
+from contextlib import closing
+from pathlib import Path
+import os
 
 from . import config as cfg
 from . import db as pipeline_db
@@ -170,6 +174,47 @@ def mark_fulfilled_retroactive() -> list[dict]:
     return _mark(find_fulfilled_ids(pending, _beets_all_albums()), pending)
 
 
+def _exact_key(artist: str, album: str) -> tuple[str, str]:
+    # Preserve punctuation and edition labels for automatic fulfillment.
+    return tuple(
+        " ".join(unicodedata.normalize("NFC", value or "").casefold().split())
+        for value in (artist, album)
+    )
+
+
+def sync_exact_music(*, dry_run: bool = False) -> list[dict]:
+    """Fulfill uniquely matched music requests when every indexed file exists."""
+    pending = [r for r in pipeline_db.get_wishlist_pending()
+               if (r["kind"] or "music") == "music"]
+    if not pending:
+        return []
+
+    albums = defaultdict(list)
+    db_uri = Path(cfg.BEETS_DB).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db_uri, uri=True, timeout=15)) as con:
+        for album_id, artist, title in con.execute(
+            "SELECT id, albumartist, album FROM albums"
+        ):
+            albums[_exact_key(artist, title)].append(album_id)
+
+        root = cfg.LIBRARY_ROOT.resolve()
+        matches = set()
+        for row in pending:
+            key = _exact_key(row["artist"], row["album"])
+            album_ids = albums.get(key, [])
+            if not all(key) or len(album_ids) != 1:
+                continue
+            files = [root / os.fsdecode(path) for path, in con.execute(
+                "SELECT path FROM items WHERE album_id = ?", (album_ids[0],)
+            ) if path]
+            if files and all(path.resolve().is_relative_to(root) and path.is_file()
+                             for path in files):
+                matches.add(row["id"])
+    if dry_run:
+        return [row for row in pending if row["id"] in matches]
+    return _mark(matches, pending)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Mark wishlist rows fulfilled by matching beets library.'
@@ -187,7 +232,15 @@ def main():
         '--dry-run', action='store_true',
         help='Show matches without marking them fulfilled.',
     )
+    parser.add_argument('--exact', action='store_true', help='Match unique music albums with live files.')
     args = parser.parse_args()
+
+    if args.exact:
+        pipeline_db.init_db()
+        for row in sync_exact_music(dry_run=args.dry_run):
+            verb = "WOULD-FULFILL" if args.dry_run else "FULFILLED"
+            print(f"[{verb}] #{row['id']} {row['artist']} - {row['album']}")
+        return 0
 
     if args.since is None and not args.retroactive:
         parser.error('pick --since N or --retroactive')

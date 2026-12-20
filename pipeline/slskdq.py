@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 import urllib.parse
@@ -65,6 +66,7 @@ from typing import Callable, Optional
 from . import config as cfg
 from . import db
 from . import identity
+from . import lookalike
 
 BEETS_DB = identity.BEETS_DB
 
@@ -76,6 +78,7 @@ ADMITTED        = 'admitted'
 WOULD_ADMIT     = 'would_admit'        # dry-run: the gate would have admitted
 REFUSED_GENERIC = 'refused:generic'
 REFUSED_LIBRARY = 'refused:in_library'
+REFUSED_REVIEW = 'refused:review'
 REFUSED_COOLING = 'refused:cooling'
 REFUSED_CAPACITY = 'refused:capacity'
 REFUSED_INFLIGHT = 'refused:in_flight'
@@ -274,6 +277,17 @@ def resolve_in_library(artist: str, album: str, db_path: str = BEETS_DB):
     return cand_key, owned
 
 
+def review_reason(artist: str, album: str, db_path: str = BEETS_DB) -> Optional[str]:
+    """Why this request needs a human before downloading, or None. A request
+    approved with --approve is never held again."""
+    matches = lookalike.find(artist, album, _library_albums(db_path))
+    if not matches or lookalike.is_approved(ledger_key(artist, album)):
+        return None
+    return (f'possibly already in library: {lookalike.describe(matches)}. '
+            f'To download anyway: python3 -m pipeline.slskdq --approve '
+            f'{shlex.quote(artist)} {shlex.quote(album)}')
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Generic-query guard (consolidated here — was duplicated/missing across stages)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -331,6 +345,12 @@ def _gate(artist: str, album: str, key0: str, tier: int, now: float, *,
     key = resolved_key or key0
     if owned and not skip_in_library:
         return refuse(REFUSED_LIBRARY, 'already in library', key)
+
+    # 2b. looks owned but identity cannot prove it -> hold for the operator
+    if not skip_in_library:
+        held = review_reason(artist, album, db_path)
+        if held:
+            return refuse(REFUSED_REVIEW, held, key)
 
     # 3. cooldown (completed-settle / failure back-off)
     if not skip_cooldown:
@@ -531,7 +551,31 @@ def main(argv=None):
                     help='prune terminal rows older than DAYS (default 30)')
     ap.add_argument('--check', nargs=2, metavar=('ARTIST', 'ALBUM'),
                     help='dry-run the admission gate for one album (no enqueue)')
+    ap.add_argument('--approve', nargs=2, metavar=('ARTIST', 'ALBUM'),
+                    help='allow a request held as a possible duplicate')
+    ap.add_argument('--held', action='store_true',
+                    help='list pending wishlist requests held as possible duplicates')
     args = ap.parse_args(argv)
+
+    if args.held:
+        db.init_db()
+        n = 0
+        for row in db.get_wishlist_pending():
+            if (row['kind'] or 'music') != 'music':
+                continue
+            reason = review_reason(row['artist'], row['album'])
+            if reason:
+                n += 1
+                print(f"#{row['id']} {row['artist']} - {row['album']}\n  {reason}")
+        print(f'{n} held')
+        return 0
+
+    if args.approve:
+        db.init_db()
+        artist, album = args.approve
+        lookalike.approve(ledger_key(artist, album), artist, album)
+        print(f'approved: {artist} - {album}')
+        return 0
 
     if args.check:
         d = enqueue(args.check[0], args.check[1], source='manual', execute=False)

@@ -345,7 +345,7 @@ def render_notification(notif: dict) -> tuple[str | None, str | None]:
 
     if event == "wishlist_queued":
         artist = notif.get("artist", "")
-        album  = notif.get("album", "")
+        album  = notif.get("album") or notif.get("folder", "")
         user   = notif.get("user", "?")
         fmt    = notif.get("fmt", "?")
         return (
@@ -356,7 +356,7 @@ def render_notification(notif: dict) -> tuple[str | None, str | None]:
 
     if event == "wishlist_no_results":
         artist = notif.get("artist", "")
-        album  = notif.get("album", "")
+        album  = notif.get("album") or notif.get("folder", "")
         return (
             f"Sent wishlist-no-results: {artist} - {album}",
             None,   # silent — daily no-results are noise; digest covers this
