@@ -89,6 +89,7 @@ class TestMainOrchestration(unittest.TestCase):
              mock.patch.object(RI, "_ledger_poll", return_value=0) as poll, \
              mock.patch.object(RI, "_busy_dirs", return_value=busy), \
              mock.patch.object(RI, "_prune_empty_dirs", return_value=0), \
+             mock.patch.object(RI, "_route_audiobooks", return_value=([], set())), \
              mock.patch.object(RI, "_read_summary", return_value=summary), \
              mock.patch.object(RI, "_plex_refresh", return_value=True) as plex, \
              mock.patch.object(RI.pipeline_db, "push_notification") as notify, \
@@ -150,6 +151,7 @@ class TestBusyShield(unittest.TestCase):
              mock.patch.object(RI, "_ledger_poll", return_value=0), \
              mock.patch.object(RI, "_busy_dirs", return_value=busy), \
              mock.patch.object(RI, "_prune_empty_dirs", return_value=0) as prune, \
+             mock.patch.object(RI, "_route_audiobooks", return_value=([], set())), \
              mock.patch.object(RI, "_read_summary", return_value={}), \
              mock.patch.object(RI, "_plex_refresh"), \
              mock.patch.object(RI.pipeline_db, "push_notification"), \
@@ -208,6 +210,7 @@ class TestLedgerPoll(unittest.TestCase):
         with mock.patch.object(RI, "setup_logging"), \
              mock.patch.object(RI, "_ledger_poll", return_value=0) as poll, \
              mock.patch.object(RI, "_prune_empty_dirs", return_value=0), \
+             mock.patch.object(RI, "_route_audiobooks", return_value=([], set())), \
              mock.patch.object(RI, "_read_summary", return_value={}), \
              mock.patch.object(RI, "_plex_refresh"), \
              mock.patch.object(RI.pipeline_db, "push_notification"), \
@@ -226,6 +229,119 @@ class TestLedgerPoll(unittest.TestCase):
         with mock.patch("pipeline.slskdq.poll",
                         side_effect=ConnectionError("slskd down")):
             self.assertEqual(RI._ledger_poll(), 0)
+
+
+
+class TestAudiobookRouting(unittest.TestCase):
+    """Audiobooks leave the inbox BEFORE the music gate (regression:
+    promote_ready.py's routing was lost in the 2026-07-02 cleanup, so The
+    Silmarillion was imported into the music library on 2026-12-16)."""
+
+    def setUp(self):
+        import tempfile
+        RI._log_fh = None
+        self.tmp = Path(tempfile.mkdtemp(prefix="ri-ab-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.inbox = self.tmp / "inbox"
+        self.inbox.mkdir()
+        lock = mock.patch.object(RI.reconcile, "RECON_DURABLE", self.tmp / "durable")
+        lock.start(); self.addCleanup(lock.stop)
+        notify = mock.patch.object(RI.pipeline_db, "push_notification")
+        self.notify = notify.start(); self.addCleanup(notify.stop)
+
+    def _folder(self, name, files=("01.flac", "02.flac"), age_min=30):
+        d = self.inbox / name
+        d.mkdir()
+        old = time.time() - age_min * 60
+        for fn in files:
+            f = d / fn
+            f.write_bytes(b"audio")
+            os.utime(f, (old, old))
+        return d
+
+    def _route(self, verdict, busy=(), route=None):
+        det = verdict if callable(verdict) else (lambda files: verdict)
+        with mock.patch.object(RI.audiobook, "looks_like_audiobook", side_effect=det), \
+             mock.patch.object(RI.audiobook, "route_audiobook",
+                               side_effect=route or (lambda f, files: Path("/ab") / f.name)) as r:
+            routed, failed = RI._route_audiobooks(self.inbox, 10, busy)
+        return routed, failed, r
+
+    def test_audiobook_is_routed_and_notified(self):
+        self._folder("The Silmarillion, Volume 1")
+        routed, failed, r = self._route((True, "mb-releasetype=audiobook"))
+        self.assertEqual([x["folder"] for x in routed], ["The Silmarillion, Volume 1"])
+        self.assertEqual(failed, set())
+        r.assert_called_once()
+        self.assertEqual(self.notify.call_args[0][0], "audiobook_routed")
+
+    def test_music_is_left_for_the_gate(self):
+        d = self._folder("Some Band - Some Album")
+        routed, failed, r = self._route((False, "no-signals"))
+        self.assertEqual(routed, [])
+        r.assert_not_called()
+        self.assertTrue(d.exists())
+        self.notify.assert_not_called()
+
+    def test_busy_and_unsettled_and_hidden_dirs_are_not_probed(self):
+        self._folder("Active Download")
+        self._folder("Fresh Folder", age_min=1)
+        self._folder("_graveyard")
+        seen = []
+        def det(files):
+            seen.append(files[0].parent.name)
+            return (True, "x")
+        self._route(det, busy={"active download"})
+        self.assertEqual(seen, [])
+
+    def test_sidecars_and_empty_files_are_ignored(self):
+        d = self._folder("Mac Copy", files=("._01.flac", "cover.jpg"))
+        (d / "02.flac").touch()
+        os.utime(d / "02.flac", (time.time() - 1800,) * 2)
+        routed, _, r = self._route((True, "x"))
+        self.assertEqual(routed, [])
+        r.assert_not_called()
+
+    def test_failed_route_is_reported_for_skip(self):
+        self._folder("Broken Book")
+        def boom(f, files):
+            raise OSError("disk full")
+        routed, failed, _ = self._route((True, "x"), route=boom)
+        self.assertEqual(routed, [])
+        self.assertEqual(failed, {"broken book"})
+
+    def test_detector_crash_falls_through_to_music_gate(self):
+        self._folder("Weird Tags")
+        def det(files):
+            raise ValueError("bad tag")
+        routed, failed, r = self._route(det)
+        self.assertEqual((routed, failed), ([], set()))
+        r.assert_not_called()
+
+    def test_lock_held_skips_routing_without_failing(self):
+        self._folder("Some Book")
+        with mock.patch.object(RI.reconcile, "writer_lock", side_effect=SystemExit(2)):
+            routed, failed, r = self._route((True, "x"))
+        self.assertEqual((routed, failed), ([], set()))
+        r.assert_not_called()
+
+    def test_main_routes_before_gate_and_skips_failures(self):
+        order = []
+        with mock.patch.object(RI, "setup_logging"), \
+             mock.patch.object(RI, "_ledger_poll", return_value=0), \
+             mock.patch.object(RI, "_busy_dirs", return_value={"active"}), \
+             mock.patch.object(RI, "_prune_empty_dirs", return_value=0), \
+             mock.patch.object(RI, "_route_audiobooks",
+                               side_effect=lambda *a: order.append("route") or ([], {"broken book"})), \
+             mock.patch.object(RI, "_read_summary", return_value={}), \
+             mock.patch.object(RI, "_plex_refresh"), \
+             mock.patch.object(RI.reconcile, "main",
+                               side_effect=lambda argv: order.append("gate") or 0) as rmain:
+            self.assertEqual(RI.main([]), 0)
+        self.assertEqual(order, ["route", "gate"])
+        argv = rmain.call_args[0][0]
+        self.assertIn("broken book", argv)
+        self.assertIn("active", argv)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 Detect audiobook folders and route them out of the music pipeline.
 
 Heuristics layer: any one *strong* signal (explicit "audiobook" or
-"spoken word" genre tag) OR two *weak* signals. Weak signals are
+"spoken word" genre tag, or a MusicBrainz release type of "audiobook" /
+"audio drama") OR two *weak* signals. Weak signals are
 "fiction"/"non-fiction" genre, mp3-only at <128 kbps, average track
 duration >20 min, and a majority of titles matching "Part N"/"Chapter N".
 
@@ -24,6 +25,19 @@ from . import config as cfg
 
 _STRONG_GENRES = re.compile(r'\b(audiobook|audio\s*book|spoken[\s-]?word)\b', re.IGNORECASE)
 _WEAK_GENRES   = re.compile(r'\b(fiction|non[\s-]?fiction)\b', re.IGNORECASE)
+# MusicBrainz secondary release types that mean "this is a book, not music".
+# "spokenword" is deliberately NOT here: MB uses it for comedy, poetry and
+# lecture albums too, which belong in Plex.
+_STRONG_RELEASE_TYPES = {'audiobook', 'audio drama', 'audiodrama'}
+# Where taggers store the MB release type, per container: Vorbis comments
+# (FLAC/Ogg/Opus; mutagen keys are case-insensitive), ID3 TXXX frames, MP4
+# freeform atoms. Picard writes RELEASETYPE, beets MUSICBRAINZ_ALBUMTYPE.
+_RELEASE_TYPE_KEYS = (
+    'releasetype', 'musicbrainz_albumtype',
+    'TXXX:RELEASETYPE', 'TXXX:MusicBrainz Album Type',
+    '----:com.apple.iTunes:RELEASETYPE',
+    '----:com.apple.iTunes:MusicBrainz Album Type',
+)
 _PART_RE       = re.compile(r'\b(part|chapter)\s*\d+\b', re.IGNORECASE)
 
 _MAX_MUSIC_BITRATE_KBPS = 128
@@ -47,6 +61,34 @@ def _get_first(tags, keys):
     return ''
 
 
+def _get_all(tags, keys) -> list[str]:
+    """Every value under any of `keys`, lowercased. Release type is
+    multi-valued (e.g. ['other', 'audiobook']), so _get_first would miss it."""
+    out: list[str] = []
+    if not tags:
+        return out
+    for k in keys:
+        try:
+            v = tags.get(k)
+        except Exception:
+            continue
+        if v is None:
+            continue
+        if hasattr(v, 'text'):
+            v = v.text
+        if not isinstance(v, (list, tuple)):
+            v = [v]
+        for item in v:
+            if isinstance(item, (bytes, bytearray)):
+                item = bytes(item).decode('utf-8', 'replace')
+            # some taggers join multiple types into one string
+            for part in re.split(r'[;/,]', str(item)):
+                part = part.strip().lower()
+                if part:
+                    out.append(part)
+    return out
+
+
 def _probe_file(path: Path) -> dict:
     try:
         mf = mutagen.File(str(path), easy=False)
@@ -62,6 +104,7 @@ def _probe_file(path: Path) -> dict:
         'artist':      _get_first(tags, ('artist', 'TPE1')),
         'albumartist': _get_first(tags, ('albumartist', 'TPE2', 'ALBUMARTIST')),
         'album':       _get_first(tags, ('album', 'TALB')),
+        'releasetypes': _get_all(tags, _RELEASE_TYPE_KEYS),
         'bitrate':     int(getattr(info, 'bitrate', 0) or 0) // 1000,
         'duration':    float(getattr(info, 'length', 0) or 0),
         'ext':         path.suffix.lower().lstrip('.'),
@@ -80,6 +123,8 @@ def extract_signals(file_infos: list[dict]) -> dict:
     exts      = {fi.get('ext') for fi in file_infos if fi.get('ext')}
 
     strong_genre = any(_STRONG_GENRES.search(g) for g in genres)
+    strong_type  = any(t in _STRONG_RELEASE_TYPES
+                       for fi in file_infos for t in fi.get('releasetypes') or ())
     weak_genre   = any(_WEAK_GENRES.search(g) for g in genres)
     # Bitrate signal is only meaningful for mp3-family files — lossless
     # encodes have effective bitrates that swamp any audiobook threshold.
@@ -97,13 +142,14 @@ def extract_signals(file_infos: list[dict]) -> dict:
     weak_score = sum([weak_genre, low_bitrate, long_duration, title_pattern])
 
     parts = []
+    if strong_type:   parts.append('mb-releasetype=audiobook')
     if strong_genre:  parts.append('genre=strong')
     if weak_genre:    parts.append('genre=weak')
     if low_bitrate:   parts.append(f'bitrate<{_MAX_MUSIC_BITRATE_KBPS}kbps')
     if long_duration: parts.append(f'avg-duration={avg_duration/60:.0f}min')
     if title_pattern: parts.append('title-part-pattern')
 
-    is_audiobook = strong_genre or weak_score >= 2
+    is_audiobook = strong_type or strong_genre or weak_score >= 2
     return {
         'is_audiobook': is_audiobook,
         'reason':       ', '.join(parts) or 'no-signals',
@@ -129,11 +175,25 @@ def _slug_safe(s: str) -> str:
     return s.strip(' .') or 'Unknown'
 
 
+# MusicBrainz credits audiobooks as "<Author> performance by <Narrator>" (or
+# "read by"/"narrated by"); keep just the author so every book by one author
+# lands in the same folder regardless of narrator.
+_NARRATOR_RE = re.compile(
+    r'\s*[,;(\[]?\s*(?:performance|performed|read|narrated)\s+by\b.*$',
+    re.IGNORECASE,
+)
+
+
+def _author_only(artist: str) -> str:
+    return _NARRATOR_RE.sub('', artist).strip() or artist
+
+
 def derive_author_title(folder: Path, infos: list[dict]) -> tuple[str, str]:
     artists = [i.get('albumartist') or i.get('artist') for i in infos]
     artists = [a for a in artists if a]
     albums  = [i.get('album') for i in infos if i.get('album')]
     author = Counter(artists).most_common(1)[0][0] if artists else 'Unknown Author'
+    author = _author_only(author)
     if albums:
         title = Counter(albums).most_common(1)[0][0]
     else:
@@ -154,13 +214,8 @@ def route_audiobook(folder: Path, audio_files: list[Path],
     if target.exists():
         target = dst_dir / f'{title}__{time.strftime("%Y%m%d-%H%M%S")}'
     shutil.move(str(folder), str(target))
-    # Best-effort: ping Audiobookshelf so it picks up the new folder right
-    # away. The auto-match timer will run a few minutes later and fill in
-    # the metadata. Any failure is non-fatal — the new book is already on
-    # disk where ABS's filesystem watcher will eventually notice it.
-    try:
-        from . import abs_automatch
-        abs_automatch.trigger_scan_all()
-    except Exception:
-        pass
+    # No explicit Audiobookshelf scan here: ABS's folder watcher already picks
+    # the move up within seconds, and a scan fired at the same moment races
+    # the watcher and adds the book TWICE (seen 2026-12-20, The Silmarillion).
+    # abs-automatch's timer fills in metadata on its next run.
     return target

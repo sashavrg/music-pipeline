@@ -16,6 +16,12 @@ ran by hand. This wraps it for unattended use:
        fragments (that happened: 2026-07-02, one album parked 4×). If the
        transfers API is unreachable the busy set is UNKNOWN, and this run's
        sweep is skipped entirely — unknown is not empty;
+    2b. route audiobooks OUT of the inbox to AUDIOBOOKS_LIBRARY_ROOT (see
+       audiobook.py) before the gate sees them. This used to live in
+       promote_ready.py and was lost when that was retired (2026-07-02), so
+       for months every audiobook was imported into the MUSIC library. A
+       folder whose routing fails is skipped this run rather than handed to
+       the music gate half-moved;
     3. run `reconcile --inbox --execute --min-age-min N --skip-dir ...` so
        settled downloads in INBOX_DIR flow into the beets library through the
        one gate (NEW / UPGRADE / DUPLICATE-discard / PARK-for-review — never a
@@ -36,8 +42,10 @@ import time
 import urllib.request
 from pathlib import Path
 
+from . import audiobook
 from . import config as cfg
 from . import db as pipeline_db
+from . import identity
 from . import reconcile
 
 LOG_FILE = str(cfg.LOG_DIR / "reconcile-import.log")
@@ -187,6 +195,66 @@ def _prune_empty_dirs(inbox: Path, min_age_min: int, busy=()) -> int:
     return removed
 
 
+def _audio_files(folder: Path) -> list[Path]:
+    """Real audio under folder: skips macOS ._ sidecars and 0-byte files."""
+    out = []
+    for p in sorted(folder.rglob("*")):
+        try:
+            if (p.is_file() and p.suffix.lower() in identity.AUDIO_EXTS
+                    and not p.name.startswith("._") and p.stat().st_size > 0):
+                out.append(p)
+        except OSError:
+            continue
+    return out
+
+
+def _route_audiobooks(inbox: Path, min_age_min: int, busy=()) -> tuple[list[dict], set[str]]:
+    """Move settled audiobook folders out of the inbox (module doc §2b).
+
+    Same candidate rules as the gate: not busy, not _/.-prefixed, settled for
+    min_age_min. Holds the reconcile writer lock so a manual reconcile can't
+    grab a folder mid-move. Returns (routed, failed): `failed` are folder
+    names the caller must --skip-dir so the music gate never imports a
+    partially moved audiobook."""
+    routed: list[dict] = []
+    failed: set[str] = set()
+    if not inbox.is_dir():
+        return routed, failed
+    try:
+        with reconcile.writer_lock(execute=True):
+            for folder_s in reconcile._list_candidate_dirs(str(inbox), busy):
+                folder = Path(folder_s)
+                if not reconcile._settled(folder_s, min_age_min):
+                    continue
+                files = _audio_files(folder)
+                if not files:
+                    continue
+                try:
+                    is_ab, why = audiobook.looks_like_audiobook(files)
+                except Exception as e:
+                    log(f"[AUDIOBOOK] detector failed on {folder.name}: {e} — "
+                        f"leaving it to the music gate", "WARN")
+                    continue
+                if not is_ab:
+                    continue
+                try:
+                    target = audiobook.route_audiobook(folder, files)
+                except Exception as e:
+                    log(f"[AUDIOBOOK] routing {folder.name} failed: {e} — "
+                        f"skipped this run", "ERROR")
+                    failed.add(folder.name.lower())
+                    continue
+                log(f"[AUDIOBOOK] {folder.name} -> {target} | {why}")
+                routed.append({"folder": folder.name, "target": str(target), "reason": why})
+                pipeline_db.push_notification(
+                    "audiobook_routed", folder.name, target=str(target), reason=why,
+                )
+    except SystemExit:
+        # writer lock held by a manual reconcile — try again next timer fire
+        log("[AUDIOBOOK] reconcile lock busy — audiobook routing skipped this run", "WARN")
+    return routed, failed
+
+
 def _read_summary(run_id: str) -> dict:
     plan = Path(str(cfg.LOG_DIR)) / "reconcile" / run_id / "plan.json"
     try:
@@ -279,8 +347,12 @@ def main(argv=None) -> int:
     if pruned:
         log(f"[CLEANUP] pruned {pruned} empty inbox dir(s)")
 
+    routed, route_failed = _route_audiobooks(Path(str(cfg.INBOX_DIR)), min_age, busy)
+    if routed:
+        log(f"[AUDIOBOOK] routed {len(routed)} audiobook(s) out of the music pipeline")
+
     argv = ["--inbox", "--execute", "--min-age-min", str(min_age), "--run-id", run_id]
-    for name in sorted(busy):
+    for name in sorted(set(busy) | route_failed):
         argv += ["--skip-dir", name]
     try:
         rc = reconcile.main(argv)

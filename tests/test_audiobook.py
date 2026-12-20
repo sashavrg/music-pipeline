@@ -11,8 +11,9 @@ from pipeline import audiobook as ab
 
 
 def _fi(*, genre='', title='', artist='', album='', albumartist='',
-        bitrate=320, duration=240, ext='flac') -> dict:
+        bitrate=320, duration=240, ext='flac', releasetypes=()) -> dict:
     return {
+        'releasetypes': list(releasetypes),
         'genre': genre, 'title': title, 'artist': artist, 'album': album,
         'albumartist': albumartist, 'bitrate': bitrate, 'duration': duration,
         'ext': ext,
@@ -20,6 +21,27 @@ def _fi(*, genre='', title='', artist='', album='', albumartist='',
 
 
 class ExtractSignalsTests(unittest.TestCase):
+
+    def test_mb_audiobook_release_type_alone_routes(self):
+        # Regression: The Silmarillion (Martin Shaw, 2001) — FLAC, ~4.6 min
+        # tracks, no genre tag; only signal is MB RELEASETYPE=[other, audiobook].
+        files = [_fi(title=f'"Ainulindale", Part {i}', bitrate=480, duration=279,
+                     releasetypes=('other', 'audiobook')) for i in range(1, 17)]
+        sig = ab.extract_signals(files)
+        self.assertTrue(sig['is_audiobook'])
+        self.assertIn('mb-releasetype=audiobook', sig['reason'])
+
+    def test_mb_audio_drama_routes(self):
+        files = [_fi(releasetypes=('audio drama',))]
+        self.assertTrue(ab.extract_signals(files)['is_audiobook'])
+
+    def test_mb_spokenword_and_ordinary_types_do_not_route(self):
+        # spokenword covers comedy/poetry albums — those stay music
+        for rt in (('album',), ('album', 'live'), ('other', 'spokenword'), ('compilation',)):
+            files = [_fi(title=f'Track {i}', releasetypes=rt) for i in range(1, 9)]
+            with self.subTest(releasetypes=rt):
+                self.assertFalse(ab.extract_signals(files)['is_audiobook'])
+
 
     def test_typical_flac_album_is_not_audiobook(self):
         files = [_fi(genre='Funk', title=f'Track {i}', bitrate=1000, duration=240)
@@ -108,3 +130,45 @@ class DeriveAuthorTitleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GetAllTests(unittest.TestCase):
+    """_get_all reads multi-valued release-type tags across containers."""
+
+    def test_vorbis_style_list(self):
+        self.assertEqual(ab._get_all({'releasetype': ['Other', 'Audiobook']}, ('releasetype',)),
+                         ['other', 'audiobook'])
+
+    def test_id3_frame_with_text(self):
+        class Frame:
+            text = ['album/audiobook']
+        self.assertEqual(ab._get_all({'TXXX:MusicBrainz Album Type': Frame()},
+                                     ('TXXX:MusicBrainz Album Type',)),
+                         ['album', 'audiobook'])
+
+    def test_mp4_freeform_bytes(self):
+        key = '----:com.apple.iTunes:MusicBrainz Album Type'
+        self.assertEqual(ab._get_all({key: [b'audiobook']}, (key,)), ['audiobook'])
+
+    def test_missing_and_empty(self):
+        self.assertEqual(ab._get_all({}, ('releasetype',)), [])
+        self.assertEqual(ab._get_all(None, ('releasetype',)), [])
+
+
+class AuthorOnlyTests(unittest.TestCase):
+    def test_narrator_credit_is_stripped(self):
+        for raw in ('J.R.R. Tolkien performance by Martin Shaw',
+                    'J.R.R. Tolkien, read by Martin Shaw',
+                    'J.R.R. Tolkien (narrated by Martin Shaw)'):
+            with self.subTest(raw=raw):
+                self.assertEqual(ab._author_only(raw), 'J.R.R. Tolkien')
+
+    def test_plain_author_unchanged(self):
+        self.assertEqual(ab._author_only('Ursula K. Le Guin'), 'Ursula K. Le Guin')
+        self.assertEqual(ab._author_only('Readymade Bypass'), 'Readymade Bypass')
+
+    def test_derive_author_title_groups_by_author(self):
+        infos = [{'albumartist': 'J.R.R. Tolkien performance by Martin Shaw',
+                  'album': 'The Silmarillion, Volume 2'}]
+        self.assertEqual(ab.derive_author_title(Path('x'), infos),
+                         ('J.R.R. Tolkien', 'The Silmarillion, Volume 2'))
