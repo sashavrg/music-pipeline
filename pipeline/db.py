@@ -594,7 +594,7 @@ def add_wishlist(artist: str, album: str, added_by: str = 'telegram',
 def get_wishlist_pending() -> list[dict]:
     with _db() as con:
         rows = con.execute(
-            'SELECT id, artist, album, added_at, last_attempt, last_queued, kind '
+            'SELECT id, artist, album, added_at, last_attempt, last_queued, kind, added_by '
             'FROM wishlist WHERE fulfilled_at IS NULL ORDER BY added_at'
         ).fetchall()
     return [dict(r) for r in rows]
@@ -613,7 +613,7 @@ def update_wishlist_attempt(wid: int, last_attempt: float, last_queued: float | 
 
 def fulfill_wishlist(wid: int):
     with _db() as con:
-        con.execute('UPDATE wishlist SET fulfilled_at=? WHERE id=?', (time.time(), wid))
+        con.execute('UPDATE wishlist SET fulfilled_at=? WHERE id=? AND fulfilled_at IS NULL', (time.time(), wid))
 
 
 def remove_wishlist(wid: int) -> bool:
@@ -725,6 +725,15 @@ def ledger_counts() -> dict:
             "SELECT state, COUNT(*) AS c FROM slskd_ledger GROUP BY state"
         ).fetchall()
     return {r['state']: r['c'] for r in rows}
+
+
+def wishlist_ledger_attempts() -> dict:
+    """Most recent wishlist transfer for each exact request spelling."""
+    with _db() as con:
+        rows = con.execute(
+            "SELECT * FROM slskd_ledger WHERE source='wishlist' ORDER BY id"
+        ).fetchall()
+    return {(row["artist"], row["album"]): row for row in rows}
 
 
 def ledger_recent(limit: int = 50) -> list:

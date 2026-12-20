@@ -345,7 +345,7 @@ def render_notification(notif: dict) -> tuple[str | None, str | None]:
 
     if event == "wishlist_queued":
         artist = notif.get("artist", "")
-        album  = notif.get("album", "")
+        album  = notif.get("album") or notif.get("folder", "")
         user   = notif.get("user", "?")
         fmt    = notif.get("fmt", "?")
         return (
@@ -356,7 +356,7 @@ def render_notification(notif: dict) -> tuple[str | None, str | None]:
 
     if event == "wishlist_no_results":
         artist = notif.get("artist", "")
-        album  = notif.get("album", "")
+        album  = notif.get("album") or notif.get("folder", "")
         return (
             f"Sent wishlist-no-results: {artist} - {album}",
             None,   # silent — daily no-results are noise; digest covers this
@@ -564,6 +564,17 @@ def process_query(rec, artist: str, album: str, profile=None):
         if wc_q:
             log(f"Wildcard retry: '{query}' -> '{wc_q}'")
             responses = recover.slskd_search(wc_q)
+            if responses is None:
+                return False, f"Search error for: {label}"
+
+    # Title-prefix retry: a CJK title with a quote-bracket tail matches
+    # nothing as a whole, but its leading part does.
+    if not responses:
+        prefix = recover.title_prefix_album(album)
+        if prefix:
+            pq = _build_query(artist, prefix)
+            log(f"Title-prefix retry: '{query}' -> '{pq}'")
+            responses = recover.slskd_search(pq)
             if responses is None:
                 return False, f"Search error for: {label}"
 

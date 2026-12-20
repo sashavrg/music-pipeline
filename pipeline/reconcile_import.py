@@ -38,6 +38,7 @@ DRY-RUN-by-default still lives in reconcile.py; this entrypoint always runs
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import urllib.request
 from pathlib import Path
@@ -47,6 +48,7 @@ from . import config as cfg
 from . import db as pipeline_db
 from . import identity
 from . import reconcile
+from . import wishlist_fulfillment
 
 LOG_FILE = str(cfg.LOG_DIR / "reconcile-import.log")
 
@@ -374,6 +376,11 @@ def main(argv=None) -> int:
     plex_ok = None
     if new or upg:
         plex_ok = _plex_refresh()
+        try:
+            for row in wishlist_fulfillment.sync_exact_music():
+                log(f"[WISHLIST] fulfilled #{row['id']} {row['artist']} - {row['album']}")
+        except (OSError, sqlite3.Error) as exc:
+            log(f"[WISHLIST] sync failed; daily check will retry: {exc}", "WARN")
     else:
         log("[PLEX] no library changes — refresh skipped")
 
