@@ -560,6 +560,16 @@ def _mb_retry_query(artist: str, album: str, original_query: str, profile):
     return retry_q, canonical_label
 
 
+def _search_error(label: str) -> str:
+    """Say why a search could not run, and that the request was not kept."""
+    if slskdq.pending_download_count() is None:
+        why = ("slskd is not answering. After a restart or power cut it re-reads the whole "
+               "library first, which can take around 20 minutes")
+    else:
+        why = "slskd is running but did not accept the search"
+    return f"Not queued: {label}\n{why}. Please send it again later."
+
+
 def process_query(rec, artist: str, album: str, profile=None):
     # `rec` is the recover module (kept as a parameter for testability —
     # tests can pass a mock). Module-level `from . import recover` means
@@ -578,7 +588,7 @@ def process_query(rec, artist: str, album: str, profile=None):
     n_existing = 0 if profile is recover.AUDIOBOOK else recover.count_existing_tracks(artist, album)
     responses  = recover.slskd_search(query)
     if responses is None:
-        return False, f"Search error for: {label}"
+        return False, _search_error(label)
 
     # Wildcard retry: big names can come back empty as exact terms.
     if not responses:
@@ -587,7 +597,7 @@ def process_query(rec, artist: str, album: str, profile=None):
             log(f"Wildcard retry: '{query}' -> '{wc_q}'")
             responses = recover.slskd_search(wc_q)
             if responses is None:
-                return False, f"Search error for: {label}"
+                return False, _search_error(label)
 
     # Title-prefix retry: a CJK title with a quote-bracket tail matches
     # nothing as a whole, but its leading part does.
@@ -598,7 +608,7 @@ def process_query(rec, artist: str, album: str, profile=None):
             log(f"Title-prefix retry: '{query}' -> '{pq}'")
             responses = recover.slskd_search(pq)
             if responses is None:
-                return False, f"Search error for: {label}"
+                return False, _search_error(label)
 
     # MusicBrainz retry: the bot's "{artist} {album}" query drops 0 results
     # on collab albums (e.g. user types 'Marvin Gaye - United' but Soulseek
@@ -611,7 +621,7 @@ def process_query(rec, artist: str, album: str, profile=None):
             log(f"MB retry: '{query}' -> '{retry_q}' ({retry_label})")
             responses = recover.slskd_search(retry_q)
             if responses is None:
-                return False, f"Search error for: {label}"
+                return False, _search_error(label)
             if responses:
                 # For downstream dedup, use the canonical artist/title once we
                 # actually matched on them — the canonical label is what gets

@@ -285,11 +285,68 @@ class TestOtherRelease(_DB):
             db.ledger_insert(f'ch:{album}', artist, album, 'wishlist', 'u', 'x\\' + name, 1)
         (inbox / 'Dropped in by hand').mkdir()
         self.patch(RI, 'log')
-        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0, {'burial - untrue'}), [])   # still transferring
-        held = RI._hold_wrong_albums(inbox, 'r', 0)
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0, {'burial - untrue'}), ([], set()))   # still transferring
+        held, failed = RI._hold_wrong_albums(inbox, 'r', 0)
+        self.assertEqual(failed, set())
         self.assertEqual([h['folder'] for h in held], ['Burial - Untrue'])
         self.assertTrue((self.tmp / '_parked' / 'r' / 'Burial - Untrue' / '1.flac').exists())
         self.assertEqual(sorted(p.name for p in inbox.iterdir()), ['Dropped in by hand', 'Kindred EP'])
+
+
+class TestWrongAlbumHoldEdges(_DB):
+    def _inbox(self, *names):
+        self.patch(RI.cfg, 'SCRATCH_ROOT', self.tmp)
+        self.patch(RI, 'log')
+        inbox = self.tmp / 'inbox'
+        for n in names:
+            (inbox / n).mkdir(parents=True)
+            (inbox / n / '1.flac').write_bytes(b'x')
+        return inbox
+
+    def test_odd_characters_do_not_switch_the_check_off(self):
+        for name in ('Olivia Dean \u2013 Messy\u2026', 'Olivia Dean \u200e- Messy', 'Olivia Dean - Mess\u00e9 \u6b4c'):
+            self.assertTrue(recover.other_release('x\\' + name, 'Raye', 'Escapism'), name)
+        self.assertEqual(recover.other_release('x\\Ti\u00ebsto\\Just Be', 'Tiesto', 'Just Be'), '')
+        self.assertEqual(recover.other_release('x\\Kiasmos\\Bl\u00f8t', 'Kiasmos', 'Blot'), '')
+
+    def test_same_folder_name_for_two_requests_is_not_held(self):
+        inbox = self._inbox('Endgame')
+        for n, album in enumerate(('Endgame', 'Another Record')):
+            db.ledger_insert(f'k{n}', 'Band', album, 'wishlist', 'u', 'x\\Endgame', 1)
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0), ([], set()))
+
+    def test_busy_name_that_casefold_would_change(self):
+        inbox = self._inbox('Stra\u00dfe')
+        db.ledger_insert('k', 'Band', 'Other', 'wishlist', 'u', 'x\\Stra\u00dfe', 1)
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0, {'stra\u00dfe'}), ([], set()))
+
+    def test_busy_lock_leaves_requested_folders_for_the_next_run(self):
+        inbox = self._inbox('Wrong')
+        db.ledger_insert('k', 'Band', 'Other', 'wishlist', 'u', 'x\\Wrong', 1)
+        def locked(execute):
+            raise SystemExit(2)
+        self.patch(RI.reconcile, 'writer_lock', locked)
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0), ([], {'wrong'}))
+
+    def test_failed_move_is_reported_for_skipping(self):
+        inbox = self._inbox('Wrong')
+        db.ledger_insert('k', 'Band', 'Other', 'wishlist', 'u', 'x\\Wrong', 1)
+        (self.tmp / '_parked').write_text('in the way')
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0), ([], {'wrong'}))
+        self.assertTrue((inbox / 'Wrong' / '1.flac').exists())
+
+
+class TestSearchErrorMessage(_DB):
+    def test_says_why_and_that_nothing_was_queued(self):
+        from pipeline import telegram_bot as bot
+        self.patch(bot.recover, 'pending_download_count', lambda: 0)
+        self.patch(bot.recover, 'slskd_search', lambda q: None)
+        for pending, words in ((None, 'not answering'), (3, 'did not accept')):
+            self.patch(bot.slskdq, 'pending_download_count', lambda p=pending: p)
+            ok, msg = bot.process_query(bot.recover, 'A', 'B', bot.recover.AUDIOBOOK)
+            self.assertFalse(ok)
+            self.assertIn(words, msg)
+            self.assertIn('Not queued: A - B', msg)
 
 
 class TestRetryCap(_DB):

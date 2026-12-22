@@ -21,6 +21,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -773,6 +774,26 @@ def expand_folder(folder: FolderResult) -> FolderResult:
 
 
 _BRACKETED_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}")
+_LATIN_FOLD = str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
+                             "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ß": "ss", "ı": "i"})
+
+
+def _fold(text: str) -> str:
+    """Plain letters only: accents dropped, invisible characters removed and any
+    punctuation turned into a space, so a peer's '…' or '’' changes nothing."""
+    out = []
+    for c in unicodedata.normalize("NFKD", text.translate(_LATIN_FOLD)):
+        kind = unicodedata.category(c)
+        if kind[0] in "LN":
+            out.append(c)
+        elif kind[0] != "M" and kind != "Cf":
+            out.append(" ")
+    return "".join(out)
+
+
+def _mostly_other_script(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    return 2 * sum(not unicodedata.name(c, "").startswith("LATIN") for c in letters) > len(letters)
 
 
 def other_release(directory: str, artist: str, album: str) -> str:
@@ -780,20 +801,24 @@ def other_release(directory: str, artist: str, album: str) -> str:
 
     Every album by a band matches its self-titled one ("Bon Iver - 22, A Million"
     has all the words of "Bon Iver - Bon Iver"), so there the folder may name
-    nothing else. Otherwise it must share a word with the album title; names in
-    another script are not judged, since folders are often translated."""
+    nothing else. Otherwise it must share a word with the album title. Names
+    mostly in another script are not judged, since folders are often translated."""
     parts = PureWindowsPath(directory.replace("/", "\\")).parts
-    album_t, artist_t = _tokens(album, keep_numbers=True), _tokens(artist, keep_numbers=True)
+
+    def words(text):
+        return _tokens(_fold(text), keep_numbers=True)
+
+    album_t, artist_t = words(album), words(artist)
     if not parts or not album_t:
         return ""
     if album_t <= artist_t:
-        extra = _tokens(_BRACKETED_RE.sub(" ", parts[-1]), keep_numbers=True) - artist_t
+        extra = words(_BRACKETED_RE.sub(" ", parts[-1])) - artist_t
         extra = {t for t in extra if not re.fullmatch(r"(19|20)\d\d", t)} - {"st", "s", "t", "self", "titled"}
         return f"the folder is '{parts[-1]}', not the self-titled album" if extra else ""
-    near = set().union(*(_tokens(p, keep_numbers=True) for p in parts[-2:]))
-    if all(t.isascii() for t in album_t | artist_t | near) and not album_t & near:
-        return f"the folder '{parts[-1]}' does not mention '{album}'"
-    return ""
+    near = set().union(*(words(p) for p in parts[-2:]))
+    if album_t & near or any(_mostly_other_script(t) for t in (album, artist, "".join(near - artist_t))):
+        return ""
+    return f"the folder '{parts[-1]}' does not mention '{album}'"
 
 
 # Up to this many files, trust the folder: a wrong pick is one album at worst.
