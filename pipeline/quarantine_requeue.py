@@ -203,6 +203,9 @@ def main():
     setup_logging()
     pipeline_db.init_db()
     log('===== slskd-quarantine-requeue start =====')
+    if not cfg.ALLOW_AUTONOMOUS_ACQUISITION:
+        log('unattended downloads are off (ALLOW_AUTONOMOUS_ACQUISITION) — nothing to do')
+        return 0
 
     state  = pipeline_db.get_quarantine_state()
     now    = time.time()

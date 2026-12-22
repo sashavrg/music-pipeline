@@ -111,6 +111,28 @@ def _pick_folder(responses, artist, album, profile, attempt, action):
     return recover.find_best_folder(responses, **options)
 
 
+def _pick_usable(responses, artist, album, profile, attempt, action, wid):
+    """Best folder that really is the requested release, expanded to its full
+    listing. Folders that turn out to be dumps are dropped and the next tried."""
+    for _ in range(5):
+        best = _pick_folder(responses, artist, album, profile, attempt, action)
+        if best is None:
+            return None
+        best = recover.expand_folder(best)
+        problem = recover.folder_problem(best, artist, album, profile)
+        if not problem:
+            return best
+        log(f'[NOT-THE-ALBUM] #{wid} {best.username}:{best.directory} — {problem}')
+        bad = PureWindowsPath(best.directory)
+        responses = [
+            {**r, "files": [f for f in r.get("files", [])
+                            if PureWindowsPath(f.get("filename", "")).parent != bad]}
+            if r.get("username") == best.username else r
+            for r in responses
+        ]
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--status", action="store_true",
@@ -124,13 +146,9 @@ def main(argv=None):
             log(f"[FULFILLED] #{row['id']} {row['artist']} - {row['album']}")
 
     pending = pipeline_db.get_wishlist_pending()
-    items = [
-        row for row in pending
-        if not (row["added_by"] == "claude-vanished-2026-11-22"
-                and row["artist"].casefold().strip() in {"complete", "new folder"})
-    ]
+    items = [row for row in pending if row["added_by"] in pipeline_db.USER_ORIGINS]
     if len(items) != len(pending):
-        log(f"[REVIEW] holding {len(pending) - len(items)} bulk folder placeholders")
+        log(f"[NOT-REQUESTED] ignoring {len(pending) - len(items)} row(s) no person added")
 
     if not items:
         log('Wishlist is empty — nothing to do')
@@ -153,12 +171,19 @@ def main(argv=None):
 
         attempt = attempts.get((artist, album))
         action, reason = _retry_policy(item, attempt, parked, now)
+        n_downloads = pipeline_db.wishlist_download_count(artist, album, item['added_at'])
+        if action not in {"wait", "review"} and n_downloads >= cfg.WISHLIST_MAX_DOWNLOADS:
+            action, reason = "gave-up", f"downloaded {n_downloads} times without a usable copy"
         search_cooling = last_attempt and now - last_attempt < SEARCH_COOLDOWN_H * 3600
         if args.status:
-            label = "cooldown" if search_cooling and action not in {"wait", "review"} else action
+            label = "cooldown" if search_cooling and action not in {"wait", "review", "gave-up"} else action
             print(f'[{label.upper()}] #{wid} {artist} - {album} | {reason}')
             continue
-        if action in {"wait", "review"}:
+        if action == "gave-up" and not (item['note'] or '').startswith('gave-up'):
+            pipeline_db.set_wishlist_note(wid, f'gave-up: {reason}')
+            pipeline_db.push_notification('wishlist_gave_up', album, artist=artist,
+                                          wid=wid, reason=reason)
+        if action in {"wait", "review", "gave-up"}:
             log(f'[{action.upper()}] #{wid} "{artist} - {album}" | {reason}')
             skipped_cooldown += 1
             continue
@@ -226,7 +251,7 @@ def main(argv=None):
             pipeline_db.update_wishlist_attempt(wid, now)
             continue
 
-        best = _pick_folder(responses, artist, album, profile, attempt, action)
+        best = _pick_usable(responses, artist, album, profile, attempt, action, wid)
         if best is None:
             log(f'[NO-QUALITY] #{wid} "{artist} - {album}" — no results passed quality filters ({profile.name})')
             no_results += 1
@@ -236,12 +261,11 @@ def main(argv=None):
         # Phase-6 gate: route through the slskd in-flight ledger. The post
         # callable performs the actual POST only when the gate admits; a refusal
         # (already owned / in flight / cooling / capacity) is not an error.
-        best = recover.expand_folder(best)
         queued_at = time.time()
         d = slskdq.enqueue(artist, album, source='wishlist',
                            post=lambda: recover.queue_download(best),
                            username=best.username, remote_dir=best.directory,
-                           file_count=best.file_count)
+                           file_count=best.file_count, max_files=profile.max_files)
         if d.admitted:
             speed_mb = best.upload_speed / 1_000_000
             queued_count += 1

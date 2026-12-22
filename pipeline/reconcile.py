@@ -268,6 +268,7 @@ class ScanMeta:
     folder: str
     n_audio: int = 0
     is_fragment: bool = False
+    missing_discs: str = ''
     intra_collision: bool = False
     orphan_disc: bool = False
     synthesized_name: bool = False
@@ -331,7 +332,11 @@ def _read_tags(path_bytes: bytes) -> dict:
     out['album'] = g('album', 'ALBUM', 'TALB', '\xa9alb')
     out['date'] = g('date', 'DATE', 'year', 'YEAR', 'TDRC', 'TYER', '\xa9day', 'originaldate')
     out['title'] = g('title', 'TITLE', 'TIT2', '\xa9nam')
-    out['disc'] = _int_before_slash(g('discnumber', 'DISCNUMBER', 'TPOS', 'disk'))
+    disc_raw = g('discnumber', 'DISCNUMBER', 'TPOS', 'disk')
+    out['disc'] = _int_before_slash(disc_raw)
+    of_n = re.match(r'\s*\d+\s*/\s*(\d+)', str(disc_raw or ''))
+    out['disctotal'] = int(of_n.group(1)) if of_n else _int_before_slash(
+        g('disctotal', 'DISCTOTAL', 'totaldiscs', 'TOTALDISCS'))
     out['track'] = _int_before_slash(g('tracknumber', 'TRACKNUMBER', 'TRCK', 'trkn'))
     out['tracktotal'] = _int_before_slash(g('tracktotal', 'TRACKTOTAL', 'totaltracks'))
     mbid = g('musicbrainz_albumid', 'MUSICBRAINZ_ALBUMID', 'TXXX:MusicBrainz Album Id',
@@ -364,7 +369,9 @@ def scan_folder_to_albumrow(folder: str, sentinel_id: int):
             rootname = os.path.basename(os.fsdecode(root))
             dm = DISC_DIR_RE.match(rootname)
             disc_from_dir = int(dm.group(2)) if dm else None
-            if dm:
+            # the folder itself is not a subfolder: counting it hid every lone
+            # "Disc 2" from the orphan check below
+            if dm and root != fb:
                 disc_dirs.add(disc_from_dir)
             for fn in files:
                 pb = os.path.join(root, fn)
@@ -453,10 +460,17 @@ def scan_folder_to_albumrow(folder: str, sentinel_id: int):
     tracktotal = int(tracktotal) if str(tracktotal).isdigit() else None
     n_real = len(items)
     contiguous = bool(tracks_present) and tracks_present == list(range(1, len(tracks_present) + 1))
-    meta.is_fragment = (
-        n_real == 1
+    disctotal = _modal([str(t.get('disctotal')) for _, t in kept if t.get('disctotal')])
+    disctotal = int(disctotal) if str(disctotal).isdigit() else 0
+    # Only trust disc numbers that are really there; untagged files prove nothing.
+    discs = {it['disc'] for it in items if it['disc']} | disc_dirs
+    if discs and disctotal > len(discs):
+        meta.missing_discs = f'{len(discs)} of {disctotal} discs'
+    meta.is_fragment = bool(
+        (n_real == 1 and tracktotal != 1)      # a tagged 1-track release is complete
         or (tracks_present and not contiguous)
         or (tracktotal and n_real < tracktotal)
+        or meta.missing_discs
     )
     meta.item_paths = [it['path'] for it in items]
     row = identity.AlbumRow(sentinel_id, albumartist, album, year, mb_albumid, mb_rg, items)
@@ -601,7 +615,8 @@ def route(ident, family, scan_meta: ScanMeta, verdict: Optional[str],
     if scan_meta.is_fragment:
         if family:
             return 'PARK', 'fragment-of-existing (acquire full release; no album surgery)'
-        return 'PARK', 'orphan-fragment (incomplete; acquire full release)'
+        discs = f'; {scan_meta.missing_discs}' if scan_meta.missing_discs else ''
+        return 'PARK', f'orphan-fragment (incomplete{discs}; acquire full release)'
     # in-run self-dedup: this key already claimed NEW this run
     if ident.key in reserved_keys and not family:
         return 'DUPLICATE', 'intra-run-duplicate (another candidate already owns this key)'

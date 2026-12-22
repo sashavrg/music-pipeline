@@ -354,6 +354,28 @@ def render_notification(notif: dict) -> tuple[str | None, str | None]:
             f"User: {user} | Format: {fmt}{_fmt_ts(ts)}",
         )
 
+    if event == "wishlist_gave_up":
+        artist = notif.get("artist", "")
+        return (
+            f"Sent wishlist-gave-up: {artist} - {folder}",
+            f"\u23f9\ufe0f Stopped trying: {artist} - {folder}\n{notif.get('reason', '')}.\n"
+            f"The copies I found are in the parked folder, not your library. "
+            f"Send /wish {artist} - {folder} to try again.{_fmt_ts(ts)}",
+        )
+
+    if event == "library_loss":
+        lines = [f"\U0001f6a8 {notif.get('files', '?')} track(s) disappeared from the library"]
+        lines += [f"  \u2022 {a}" for a in (notif.get("albums") or [])[:10]]
+        if notif.get("more"):
+            lines.append(f"  \u2026 and {notif['more']} more")
+        if notif.get("snapshot"):
+            lines.append(f"\nThey can be restored from {notif['snapshot']}")
+        return f"Sent library-loss alert: {notif.get('files')} file(s)", "\n".join(lines) + _fmt_ts(ts)
+
+    if event == "library_guard_problem":
+        return ("Sent library-guard problem",
+                f"\U0001f6a8 Library check could not run: {notif.get('reason', '?')}{_fmt_ts(ts)}")
+
     if event == "wishlist_no_results":
         artist = notif.get("artist", "")
         album  = notif.get("album") or notif.get("folder", "")
@@ -548,8 +570,8 @@ def process_query(rec, artist: str, album: str, profile=None):
     query = _build_query(artist, album)
 
     pending = recover.pending_download_count()
-    if pending >= recover.MAX_PENDING_DL:
-        return False, f"Queue is busy ({pending}/{recover.MAX_PENDING_DL}). Try again in a few minutes."
+    if pending >= cfg.BOT_MAX_PENDING_DL:
+        return False, f"Queue is busy ({pending}/{cfg.BOT_MAX_PENDING_DL}). Try again in a few minutes."
 
     # Audiobooks live outside the music library, so the dedup check that
     # compares against beets is meaningless for them.
@@ -630,7 +652,7 @@ def process_query(rec, artist: str, album: str, profile=None):
     # Unlike the short-lived producers, the bot must invalidate its library
     # snapshot for every request so newly imported albums are visible.
     slskdq.refresh_library()
-    best, attempts, failed_users = None, 0, set()
+    best, attempts, failed_users, rejected = None, 0, set(), ""
     for cand in candidates:
         # One offline peer fails for every folder it shares — don't burn
         # attempts re-asking the same dead user.
@@ -643,12 +665,18 @@ def process_query(rec, artist: str, album: str, profile=None):
         # compilation asked for by one artist that's a fragment of the album.
         if cand is not candidates[0]:
             cand = recover.expand_folder(cand)
+        problem = recover.folder_problem(cand, artist, album, profile)
+        if problem:
+            log(f"Skipping {cand.username}:{cand.directory} — {problem}")
+            rejected = problem
+            continue
         decision = slskdq.enqueue(
             artist, album, source='telegram',
             post=lambda: recover.queue_download(cand),
             skip_in_library=(profile is recover.AUDIOBOOK or n_existing > 0),
             username=cand.username, remote_dir=cand.directory,
-            file_count=cand.file_count,
+            file_count=cand.file_count, max_files=profile.max_files,
+            max_pending=cfg.BOT_MAX_PENDING_DL,
         )
         if decision.admitted:
             best = cand
@@ -657,6 +685,8 @@ def process_query(rec, artist: str, album: str, profile=None):
             return False, f"Not queued: {label}\n{decision.reason}"
         failed_users.add(cand.username)
 
+    if best is None and rejected and not failed_users:
+        return False, f"Nothing usable found for: {label}\nBest match was wrong: {rejected}."
     if best is None:
         return False, (
             f"Failed to queue download for: {label}\n"

@@ -107,9 +107,12 @@ class TestMainOrchestration(unittest.TestCase):
         plex.assert_called_once()
         notify.assert_called_once()
 
-    def test_refresh_on_upgrade(self):
-        _, plex, _, _ = self._run({"NEW": 0, "UPGRADE": 2, "PARK": 0, "DUPLICATE": 0})
-        plex.assert_called_once()
+    def test_upgrade_is_reported_as_parked(self):
+        # the gate parks every UPGRADE, so nothing landed and Plex has no news
+        _, plex, notify, _ = self._run({"NEW": 0, "UPGRADE": 2, "PARK": 0, "DUPLICATE": 0})
+        plex.assert_not_called()
+        self.assertEqual(notify.call_args.kwargs["park"], 2)
+        self.assertEqual(notify.call_args.kwargs["upgrade"], 0)
 
     def test_no_refresh_when_nothing_changed(self):
         ret, plex, notify, _ = self._run({"NEW": 0, "UPGRADE": 0, "PARK": 0, "DUPLICATE": 3})

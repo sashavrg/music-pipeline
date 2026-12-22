@@ -14,6 +14,9 @@ coordinates capacity. This module is the chokepoint every producer calls FIRST,
 and only POSTs to slskd if admitted.
 
 THE GATE — enqueue() refuses if ANY of these trips, in this order:
+  0. not-requested — the producer picks albums by itself (AUTONOMOUS_SOURCES) and
+                    cfg.ALLOW_AUTONOMOUS_ACQUISITION is off
+  0b. too-big     — more files than any album has: a peer's dump folder
   1. generic-query — (artist, album) is too generic/empty to search safely
   2. in-library   — we already own this album (identity oracle, convergence-aware)
   3. cooling      — a recent terminal event for this identity (completed-settle or
@@ -45,14 +48,14 @@ frees. poll() is best-effort: the AUTHORITATIVE "do we already have it" is the
 in-library check at admit time, so an imperfect poll can never create a duplicate
 — only a slightly slower retry.
 
-SAFETY: the autonomy timers that drive the producers are still DISABLED. This
-module is inert until an operator re-enables them one at a time. Re-enabling
-autonomy is the exact failure that triggered the rebuild — it is a separate,
-deliberately-gated step, not part of shipping the ledger.
+POLICY (2026-12-21): only albums a person asked for are downloaded. Unattended
+producers filled the library with unrequested records twice, so the rule lives
+here, at the chokepoint, and not only in which timers happen to be enabled.
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import shlex
 import sys
@@ -73,6 +76,9 @@ BEETS_DB = identity.BEETS_DB
 # Producers and the ledger 'source' column values.
 SOURCES = ('recover', 'incomplete', 'quarantine', 'fill', 'wishlist', 'manual', 'telegram')
 
+# Producers that decide for themselves what to fetch.
+AUTONOMOUS_SOURCES = frozenset({'recover', 'incomplete', 'quarantine', 'fill'})
+
 # Decision.state values (machine-readable outcomes).
 ADMITTED        = 'admitted'
 WOULD_ADMIT     = 'would_admit'        # dry-run: the gate would have admitted
@@ -83,6 +89,8 @@ REFUSED_COOLING = 'refused:cooling'
 REFUSED_CAPACITY = 'refused:capacity'
 REFUSED_INFLIGHT = 'refused:in_flight'
 REFUSED_UNAVAILABLE = 'refused:unavailable'
+REFUSED_POLICY  = 'refused:not_requested'
+REFUSED_TOO_BIG = 'refused:too_big'
 POST_FAILED     = 'post_failed'
 
 
@@ -142,18 +150,44 @@ def _is_success(s: str) -> bool:
     return 'Succeeded' in s
 
 
+def _last_activity(f: dict) -> Optional[float]:
+    """Epoch of the newest timestamp slskd has for a file (UTC), or None."""
+    newest = None
+    for k in ('requestedAt', 'enqueuedAt', 'startedAt', 'endedAt'):
+        raw = f.get(k)
+        if not raw:
+            continue
+        try:   # slskd writes 7 fractional digits and no zone; it means UTC
+            t = datetime.datetime.strptime(str(raw)[:19], '%Y-%m-%dT%H:%M:%S').replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            continue
+        newest = t if newest is None else max(newest, t)
+    return newest
+
+
+def _is_stalled(f: dict, now: float) -> bool:
+    """Parked in the peer's queue for hours: waiting on them, not on us."""
+    if 'Queued' not in f.get('state', '') or 'Remotely' not in f.get('state', ''):
+        return False
+    t = _last_activity(f)
+    return t is not None and now - t >= cfg.STALLED_QUEUE_H * 3600
+
+
+def count_pending(transfers: list, now: Optional[float] = None) -> int:
+    """Live transfers that use local capacity. Files stalled in a peer's queue
+    are excluded: on 2026-12-17 one peer's 1,563 stalled files locked every
+    request out for four days."""
+    now = time.time() if now is None else now
+    return sum(1 for u in transfers for d in u.get('directories', [])
+               for f in d.get('files', [])
+               if _is_live_state(f.get('state', '')) and not _is_stalled(f, now))
+
+
 def pending_download_count() -> Optional[int]:
-    """slskd's own count of transfers still queued or in progress (capacity gate)."""
+    """Transfers counting against the capacity gate, None if slskd is unreachable."""
     transfers = _transfers()
-    if transfers is None:
-        return None
-    n = 0
-    for u in transfers:
-        for d in u.get('directories', []):
-            for f in d.get('files', []):
-                if _is_live_state(f.get('state', '')):
-                    n += 1
-    return n
+    return None if transfers is None else count_pending(transfers)
 
 
 def _dirkey(s: str) -> str:
@@ -328,12 +362,22 @@ def _cooldown_reason(identity_key: str, now: float) -> Optional[str]:
 # ─────────────────────────────────────────────────────────────────────────────
 def _gate(artist: str, album: str, key0: str, tier: int, now: float, *,
           skip_in_library: bool, skip_cooldown: bool,
-          max_pending: Optional[int], db_path: str):
+          max_pending: Optional[int], db_path: str, source: str = '',
+          file_count: int = 0, max_files: Optional[int] = None):
     """Run checks 1-4 (everything except the atomic in-flight INSERT). Returns
     (resolved_key, refusal_Decision_or_None). A None refusal means the gate is
     clear up to the in-flight claim."""
     def refuse(state, reason, key):
         return key, Decision(False, state, key, tier, reason)
+
+    # 0. nobody asked for it
+    if source in AUTONOMOUS_SOURCES and not cfg.ALLOW_AUTONOMOUS_ACQUISITION:
+        return refuse(REFUSED_POLICY,
+                      f'{source} downloads are off (only requested albums are fetched)', key0)
+
+    # 0b. not an album
+    if max_files is not None and file_count > max_files:
+        return refuse(REFUSED_TOO_BIG, f'{file_count} files > {max_files}: not an album folder', key0)
 
     # 1. generic query
     if is_generic_query(artist, album):
@@ -376,7 +420,8 @@ def _gate(artist: str, album: str, key0: str, tier: int, now: float, *,
 def claim(artist: str, album: str, *, source: str,
           skip_in_library: bool = False, skip_cooldown: bool = False,
           username: str = '', remote_dir: str = '', file_count: int = 0,
-          max_pending: Optional[int] = None, db_path: str = BEETS_DB) -> Decision:
+          max_pending: Optional[int] = None, db_path: str = BEETS_DB,
+          max_files: Optional[int] = None) -> Decision:
     """Run the gate and, if clear, ATOMICALLY claim the in-flight slot WITHOUT
     posting. Returns a Decision with .rowid set on success. The caller then
     performs its own slskd POST(s) and MUST call settle(rowid, ok) afterward.
@@ -391,7 +436,8 @@ def claim(artist: str, album: str, *, source: str,
     tier = identity.base_identity(_candidate_row(artist, album)).tier
     key, refusal = _gate(artist, album, key0, tier, now,
                          skip_in_library=skip_in_library, skip_cooldown=skip_cooldown,
-                         max_pending=max_pending, db_path=db_path)
+                         max_pending=max_pending, db_path=db_path, source=source,
+                         file_count=file_count, max_files=max_files)
     if refusal is not None:
         return refusal
     rowid = db.ledger_insert(key, artist, album, source, username, remote_dir, file_count)
@@ -417,7 +463,7 @@ def enqueue(artist: str, album: str, *, source: str,
             skip_in_library: bool = False, skip_cooldown: bool = False,
             username: str = '', remote_dir: str = '', file_count: int = 0,
             max_pending: Optional[int] = None, execute: bool = True,
-            db_path: str = BEETS_DB) -> Decision:
+            db_path: str = BEETS_DB, max_files: Optional[int] = None) -> Decision:
     """Admit-or-refuse a wanted album and, when admitted, claim the in-flight slot
     and run `post` to POST the download to slskd. The single-POST convenience
     wrapper around claim()+settle().
@@ -437,7 +483,8 @@ def enqueue(artist: str, album: str, *, source: str,
         tier = identity.base_identity(_candidate_row(artist, album)).tier
         key, refusal = _gate(artist, album, key0, tier, now,
                              skip_in_library=skip_in_library, skip_cooldown=skip_cooldown,
-                             max_pending=max_pending, db_path=db_path)
+                             max_pending=max_pending, db_path=db_path, source=source,
+                             file_count=file_count, max_files=max_files)
         # NB: a refusal Decision is falsy (__bool__ == admitted), so test None
         # explicitly — `refusal or ...` would silently swallow refusals.
         if refusal is not None:
@@ -449,7 +496,8 @@ def enqueue(artist: str, album: str, *, source: str,
 
     d = claim(artist, album, source=source, skip_in_library=skip_in_library,
               skip_cooldown=skip_cooldown, username=username, remote_dir=remote_dir,
-              file_count=file_count, max_pending=max_pending, db_path=db_path)
+              file_count=file_count, max_pending=max_pending, db_path=db_path,
+              max_files=max_files)
     if not d.admitted:
         return d
 
@@ -483,6 +531,8 @@ def _classify_row(row, transfers: list, now: float):
             if (row['state'] == 'queued' and age_h >= cfg.LEDGER_STALE_EXPIRE_H
                     and all(_is_live_state(s) for s in states)):
                 return 'expired', f'queued in slskd without starting > {cfg.LEDGER_STALE_EXPIRE_H}h'
+            if age_h >= cfg.LEDGER_ABANDON_H:
+                return 'expired', f'unfinished and idle > {cfg.LEDGER_ABANDON_H}h'
             return None, ''
         if all(_is_success(s) for s in states):
             return 'completed', f'{len(states)} file(s) succeeded'
@@ -492,6 +542,27 @@ def _classify_row(row, transfers: list, now: float):
     if age_h >= cfg.LEDGER_STALE_EXPIRE_H:
         return 'expired', f'absent from slskd > {cfg.LEDGER_STALE_EXPIRE_H}h'
     return None, ''
+
+
+def _abandoned_untracked(transfers: list, now: float) -> list:
+    """(username, directory) of slskd folders with queued files that no live
+    ledger row accounts for and where nothing has moved for LEDGER_ABANDON_H.
+    Nothing else would ever expire them. The window is long because a download
+    started by hand in the slskd UI has no ledger row either."""
+    tracked = {(r['username'], _remote_path_key(r['remote_dir'])) for r in db.ledger_live_rows()}
+    out = []
+    for u in transfers:
+        for d in u.get('directories', []):
+            files = d.get('files', [])
+            states = [f.get('state', '') for f in files]
+            if not any(_is_live_state(s) for s in states) or any(_is_active(s) for s in states):
+                continue
+            if (u.get('username'), _remote_path_key(d.get('directory', ''))) in tracked:
+                continue
+            seen = [t for t in map(_last_activity, files) if t is not None]
+            if seen and now - max(seen) >= cfg.LEDGER_ABANDON_H * 3600:
+                out.append((u.get('username', ''), d.get('directory', '')))
+    return out
 
 
 def poll(execute: bool = True) -> list:
@@ -511,6 +582,10 @@ def poll(execute: bool = True) -> list:
                     _cancel_live_transfers(transfers, row['username'], row['remote_dir'])
                 db.ledger_set_state(row['id'], new, note)
             changes.append((row['id'], row['identity_key'], row['state'], new))
+    for username, directory in _abandoned_untracked(transfers, now):
+        if execute:
+            _cancel_live_transfers(transfers, username, directory)
+        changes.append((0, f'{username}:{directory}', 'untracked', 'cancelled'))
     return changes
 
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the library for disappeared music daily
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+RandomizedDelaySec=10min
+Persistent=true
+Unit=pipeline-library-guard.service
+
+[Install]
+WantedBy=timers.target

@@ -143,6 +143,20 @@ LOST_ALBUMS_FILE = _str("LOST_ALBUMS_FILE", str(LIBRARY_ROOT.parent / "LOST_ALBU
 # weights upload speed, so fast peers keep winning when they exist.
 MIN_UPLOAD_SPEED = _int("MIN_UPLOAD_SPEED", 500_000)   # bytes/s
 MAX_PENDING_DL   = _int("MAX_PENDING_DL", 100)
+# A person typing an album name is not a runaway producer: only a truly absurd
+# backlog should turn them away.
+BOT_MAX_PENDING_DL = _int("BOT_MAX_PENDING_DL", 500)
+# A file parked in a peer's queue ("Queued, Remotely") this long uses no local
+# capacity, so it stops counting against the caps above.
+STALLED_QUEUE_H  = _int("STALLED_QUEUE_H", 6)
+
+# ─── Who may start a download ───────────────────────────────────────────────
+# Only things a person asked for. recover / fill-missing / quarantine-requeue /
+# incomplete-watchdog choose albums on their own and are refused unless this is
+# set for a deliberate, attended run.
+ALLOW_AUTONOMOUS_ACQUISITION = _bool("ALLOW_AUTONOMOUS_ACQUISITION", False)
+# Times one wishlist request may be downloaded before it stops and tells the user.
+WISHLIST_MAX_DOWNLOADS = _int("WISHLIST_MAX_DOWNLOADS", 3)
 
 # slskd search/poll behaviour (recover.py)
 SEARCH_DELAY    = _int("SEARCH_DELAY",    10)
@@ -176,6 +190,9 @@ TELEGRAM_POLL_WAIT    = _int("TELEGRAM_POLL_WAIT",    2)
 LEDGER_COMPLETED_SETTLE_H = _int("LEDGER_COMPLETED_SETTLE_H", 24)
 LEDGER_FAILURE_COOLDOWN_H = _int("LEDGER_FAILURE_COOLDOWN_H", 12)
 LEDGER_STALE_EXPIRE_H     = _int("LEDGER_STALE_EXPIRE_H",     48)
+# Nothing has moved for this long: give up on a half-finished folder, and cancel
+# slskd transfers no ledger row accounts for.
+LEDGER_ABANDON_H          = _int("LEDGER_ABANDON_H",          168)
 
 # Scheduled reconcile import (rebuild — consumer side, reconcile_import.py).
 # Only folders whose newest file settled at least this long ago are imported,

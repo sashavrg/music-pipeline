@@ -568,6 +568,13 @@ def prune_notify_queue(retain_days: int = 30) -> int:
 
 # ── wishlist ──────────────────────────────────────────────────────────────────
 
+# Wishlist rows added by a person. Rows from anywhere else (scripts, assistant
+# sessions) are never downloaded: a 497-row bulk import on 2026-11-22 filled the
+# library with records nobody recognised.
+# 'user-approved' = a list the user approved outside the bot (2026-12-22, lost albums).
+USER_ORIGINS = ('telegram', 'user-approved')
+
+
 def add_wishlist(artist: str, album: str, added_by: str = 'telegram',
                   kind: str = 'music') -> tuple[int, bool]:
     """
@@ -583,6 +590,10 @@ def add_wishlist(artist: str, album: str, added_by: str = 'telegram',
             (artist, album),
         ).fetchone()
         if existing:
+            # Asking again makes it the user's own request and restarts its attempts.
+            if added_by in USER_ORIGINS:
+                con.execute("UPDATE wishlist SET added_by=?, added_at=?, note='' WHERE id=?",
+                            (added_by, time.time(), existing['id']))
             return existing['id'], False
         cur = con.execute(
             'INSERT INTO wishlist (artist, album, added_at, added_by, kind) VALUES (?,?,?,?,?)',
@@ -594,7 +605,7 @@ def add_wishlist(artist: str, album: str, added_by: str = 'telegram',
 def get_wishlist_pending() -> list[dict]:
     with _db() as con:
         rows = con.execute(
-            'SELECT id, artist, album, added_at, last_attempt, last_queued, kind, added_by '
+            'SELECT id, artist, album, added_at, last_attempt, last_queued, kind, added_by, note '
             'FROM wishlist WHERE fulfilled_at IS NULL ORDER BY added_at'
         ).fetchall()
     return [dict(r) for r in rows]
@@ -609,6 +620,11 @@ def update_wishlist_attempt(wid: int, last_attempt: float, last_queued: float | 
             )
         else:
             con.execute('UPDATE wishlist SET last_attempt=? WHERE id=?', (last_attempt, wid))
+
+
+def set_wishlist_note(wid: int, note: str):
+    with _db() as con:
+        con.execute('UPDATE wishlist SET note=? WHERE id=?', (note, wid))
 
 
 def fulfill_wishlist(wid: int):
@@ -734,6 +750,15 @@ def wishlist_ledger_attempts() -> dict:
             "SELECT * FROM slskd_ledger WHERE source='wishlist' ORDER BY id"
         ).fetchall()
     return {(row["artist"], row["album"]): row for row in rows}
+
+
+def wishlist_download_count(artist: str, album: str, since: float) -> int:
+    """How many times this wishlist request has been downloaded since `since`."""
+    with _db() as con:
+        return con.execute(
+            "SELECT COUNT(*) FROM slskd_ledger WHERE source='wishlist' "
+            "AND artist=? AND album=? AND queued_at>=?", (artist, album, since),
+        ).fetchone()[0]
 
 
 def ledger_recent(limit: int = 50) -> list:

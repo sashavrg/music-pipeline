@@ -359,6 +359,9 @@ def main():
     setup_logging()
     pipeline_db.init_db()
     log('===== slskd-incomplete-watchdog start =====')
+    if not cfg.ALLOW_AUTONOMOUS_ACQUISITION:
+        log('unattended downloads are off (ALLOW_AUTONOMOUS_ACQUISITION) — nothing to do')
+        return 0
 
     if not INCOMPLETE_DIR.is_dir():
         log(f'Incomplete dir not found: {INCOMPLETE_DIR}', 'WARN')

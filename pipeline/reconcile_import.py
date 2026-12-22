@@ -266,6 +266,29 @@ def _read_summary(run_id: str) -> dict:
         return {}
 
 
+def _journal_records(run_id: str) -> list[dict]:
+    path = Path(str(cfg.LOG_DIR)) / "reconcile" / run_id / "journal.jsonl"
+    try:
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def _apply_outcomes(summ: dict, records: list[dict]) -> tuple[int, int]:
+    """(landed, parked) counts of what happened, not what was planned. The gate
+    parks every UPGRADE and any NEW that beets refuses, but the plan's counts were
+    reported as imports, so 30 parked albums were announced as upgraded."""
+    if records:
+        return (sum(1 for r in records if r.get("op") == "NEW" and (
+                    r.get("state") == "DONE"
+                    or str(r.get("reason", "")).startswith("multi-album"))),
+                sum(1 for r in records if r.get("op") == "PARK"))
+    return int(summ.get("NEW", 0)), int(summ.get("PARK", 0)) + int(summ.get("UPGRADE", 0))
+
+
+_UPGRADE_NOTE = "better copy of an album you already have; your copy was left alone"
+
+
 def _plan_candidates(run_id: str) -> list[dict]:
     plan = Path(str(cfg.LOG_DIR)) / "reconcile" / run_id / "plan.json"
     if not plan.exists():
@@ -286,13 +309,22 @@ def _read_parked(run_id: str) -> list[dict]:
     Without this a park-only run notified as a bare count, which on 2026-10-01
     read as a successful import of a 4-of-18-track Madoka OST fragment."""
     out: list[dict] = []
+    late = {r.get("folder"): r.get("reason") for r in _journal_records(run_id)
+            if r.get("op") == "PARK"}
     for entry in _plan_candidates(run_id):
-        if entry.get("route") != "PARK":
-            continue
         cand = entry.get("candidate", {}) or {}
+        route = entry.get("route")
+        if route == "UPGRADE":
+            reason = _UPGRADE_NOTE
+        elif route == "PARK":
+            reason = entry.get("route_reason") or ""
+        elif cand.get("path") in late:      # planned NEW, parked at import time
+            reason = late[cand["path"]] or ""
+        else:
+            continue
         out.append({
             "folder": Path(str(cand.get("path", ""))).name,
-            "reason": entry.get("route_reason") or "",
+            "reason": reason,
             "tracks": cand.get("n_audio_files"),
         })
     return out
@@ -308,10 +340,11 @@ def _read_landed(run_id: str) -> list[dict]:
     mis-file is visible in the notification instead of being found weeks later.
     """
     out: list[dict] = []
+    parked = {r.get("folder") for r in _journal_records(run_id) if r.get("op") == "PARK"}
     for entry in _plan_candidates(run_id):
-        if entry.get("route") not in ("NEW", "UPGRADE"):
-            continue
         cand = entry.get("candidate", {}) or {}
+        if entry.get("route") != "NEW" or cand.get("path") in parked:
+            continue
         folder = Path(str(cand.get("path", ""))).name
         artist = (cand.get("scanned_albumartist") or "").strip()
         album  = (cand.get("scanned_album") or "").strip()
@@ -367,14 +400,12 @@ def main(argv=None) -> int:
         return 1
 
     summ = _read_summary(run_id)
-    new = int(summ.get("NEW", 0))
-    upg = int(summ.get("UPGRADE", 0))
+    new, park = _apply_outcomes(summ, _journal_records(run_id))
     dup = int(summ.get("DUPLICATE", 0))
-    park = int(summ.get("PARK", 0))
-    log(f"[SUMMARY] NEW={new} UPGRADE={upg} DUPLICATE={dup} PARK={park} (reconcile rc={rc})")
+    log(f"[SUMMARY] NEW={new} DUPLICATE={dup} PARK={park} (reconcile rc={rc})")
 
     plex_ok = None
-    if new or upg:
+    if new:
         plex_ok = _plex_refresh()
         try:
             for row in wishlist_fulfillment.sync_exact_music():
@@ -386,10 +417,10 @@ def main(argv=None) -> int:
 
     # Surface anything imported or needing review, but never fail the unit on a
     # park (a park is the gate doing its job, not an outage).
-    if new or upg or park:
+    if new or park:
         pipeline_db.push_notification(
             "reconcile_import", run_id,
-            new=new, upgrade=upg, duplicate=dup, park=park, run_id=run_id,
+            new=new, upgrade=0, duplicate=dup, park=park, run_id=run_id,
             albums=_read_landed(run_id), parked=_read_parked(run_id),
             plex_ok=plex_ok,
         )

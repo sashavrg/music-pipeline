@@ -151,6 +151,10 @@ class TestClassifyRow(unittest.TestCase):
 # ─────────────────────────────────────────────────────────────────────────────
 class _DBTest(unittest.TestCase):
     def setUp(self):
+        # these tests are about the ledger; who may download is test_requested_only.py
+        policy = mock.patch.object(Q.cfg, 'ALLOW_AUTONOMOUS_ACQUISITION', True)
+        policy.start()
+        self.addCleanup(policy.stop)
         self.tmp = tempfile.mkdtemp(prefix='slskdq_test_')
         self._orig = (db.DB_DIR, db.DB_PATH)
         db.DB_DIR = Path(self.tmp)

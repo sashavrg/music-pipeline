@@ -1,0 +1,10 @@
+[Unit]
+Description=Alert when music disappears from the library
+RequiresMountsFor=/mnt/storage
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/music-pipeline.env
+ExecStart=/usr/local/bin/pipeline-library-guard
+StandardOutput=journal
+StandardError=journal

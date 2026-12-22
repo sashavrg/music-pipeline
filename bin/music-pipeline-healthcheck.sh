@@ -322,6 +322,7 @@ check_timer_active "slskd-fill-missing-tracks.timer"
 check_timer_active "slskd-quarantine-requeue.timer"
 check_timer_active "slskd-wishlist-check.timer"
 check_timer_active "pipeline-weekly-digest.timer"
+check_timer_active "pipeline-library-guard.timer"
 
 check_disk_threshold "${SCRATCH_DISK_MOUNT:-/mnt/scratch}" "scratch"
 check_disk_threshold "${STORAGE_DISK_MOUNT:-/mnt/storage}" "storage"

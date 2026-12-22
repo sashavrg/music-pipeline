@@ -176,6 +176,9 @@ def main():
     setup_logging()
     pipeline_db.init_db()
     log('===== slskd-fill-missing-tracks start =====')
+    if not cfg.ALLOW_AUTONOMOUS_ACQUISITION:
+        log('unattended downloads are off (ALLOW_AUTONOMOUS_ACQUISITION) — nothing to do')
+        return 0
 
     hold_state = pipeline_db.get_held_folders()
     fill_state = pipeline_db.get_fill_state()

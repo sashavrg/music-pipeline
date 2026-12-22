@@ -81,6 +81,7 @@ class QualityProfile:
     min_upload_speed: int             # bytes/s
     mp3_min_kbps:     int
     format_scores:    dict[str, int]  # full ext → base-score override
+    max_files:        int = 200       # more than this in one folder is not a release
 
 
 MUSIC = QualityProfile(
@@ -93,6 +94,7 @@ MUSIC = QualityProfile(
 AUDIOBOOK = QualityProfile(
     name='audiobook',
     min_upload_speed=500_000,   # 0.5 MB/s — many audiobook peers are slow
+    max_files=1000,             # chapter-split books run to hundreds of files
     mp3_min_kbps=24,            # 32/48/64 kbps mono is normal
     format_scores={
         # Same lossless tiers as MUSIC so a rare FLAC rip still wins, but
@@ -117,6 +119,7 @@ class FolderResult:
     score:        int     # composite quality+speed score
     upload_speed: int     # bytes/s
     file_count:   int
+    search_hits:  int = 0  # files that matched the search, when expanded past them
 
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -569,6 +572,15 @@ def _unrequested_artist_penalty(folder_dir: str,
             penalty -= 60
     return penalty
 
+_DISC_LEAF_RE = re.compile(r'^(?:disc|cd|disk|disque)[\s_\-]*0*\d+$', re.IGNORECASE)
+
+
+def _disc_leaf_penalty(folder_dir: str) -> int:
+    """A 'CD 2' folder is one part of a release and downloading it yields a
+    fragment, so prefer any peer that keeps the whole album in one folder."""
+    return -120 if _DISC_LEAF_RE.match(PureWindowsPath(folder_dir).name.strip()) else 0
+
+
 def _score_folder(audio_files: list, upload_speed: int,
                   album_tokens: set[str] | None = None,
                   artist_tokens: set[str] | None = None,
@@ -598,8 +610,29 @@ def _score_folder(audio_files: list, upload_speed: int,
         name_bonus = _folder_match_bonus(folder_dir, album_tokens or set(), artist_tokens or set())
         name_bonus += _unrequested_artist_penalty(folder_dir, album_tokens or set(), artist_tokens or set())
         name_bonus += _va_marker_penalty(folder_dir, artist_tokens or set())
+        name_bonus += _disc_leaf_penalty(folder_dir)
 
     return base + speed_bonus + count_bonus + name_bonus
+
+
+# Bigger folders than this are likely a peer's collection, not a fuller copy.
+_FULL_COPY_MAX = 40
+
+
+def _fragments_last(results: list, album_tokens: set[str], artist_tokens: set[str]) -> list:
+    """Best score first, except that a folder holding a third or less of what an
+    equally well-named folder offers goes after all the others. Speed and format
+    outscored completeness, so on 2026-12-22 one FLAC track beat all eight."""
+    def name(r):
+        return _folder_match_bonus(r.directory, album_tokens, artist_tokens)
+
+    named = [(name(r), r.file_count) for r in results if r.file_count <= _FULL_COPY_MAX]
+
+    def is_fragment(r):
+        mine = name(r)
+        return any(r.file_count * 3 <= n for bonus, n in named if bonus >= mine)
+
+    return sorted(results, key=lambda r: (is_fragment(r), -r.score))
 
 
 def _split_query(query: str, artist: str, album: str) -> tuple[set[str], set[str]]:
@@ -627,47 +660,8 @@ def find_best_folder(responses: list, query: str = "",
     when the peer also shares the requested album. See _folder_match_bonus().
     Pass `profile=AUDIOBOOK` to relax format/bitrate/speed thresholds for
     audiobook content (mp3 ≥ 24 kbps, m4a/m4b accepted, 0.5 MB/s floor)."""
-    best_score = -1
-    best: Optional[FolderResult] = None
-    album_tokens, artist_tokens = _split_query(query, artist, album)
-
-    for resp in responses:
-        username     = resp.get("username", "")
-        upload_speed = resp.get("uploadSpeed", 0)
-        files        = resp.get("files", [])
-
-        if upload_speed < profile.min_upload_speed:
-            continue
-
-        # Group files by parent directory
-        folders: dict[str, list] = {}
-        for f in files:
-            d = str(PureWindowsPath(f.get("filename", "")).parent)
-            folders.setdefault(d, []).append(f)
-
-        for directory, dir_files in folders.items():
-            audio = [f for f in dir_files if _ext(f.get("filename", "")) in profile.format_scores]
-            if not audio:
-                continue
-
-            score = _score_folder(audio, upload_speed,
-                                   album_tokens=album_tokens,
-                                   artist_tokens=artist_tokens,
-                                   profile=profile)
-            if score <= best_score:
-                continue
-
-            exts = [_ext(f.get("filename", "")) for f in audio]
-            fmt  = max(set(exts), key=exts.count)
-
-            best_score = score
-            best = FolderResult(
-                username=username, directory=directory, files=audio,
-                fmt=fmt, score=score, upload_speed=upload_speed,
-                file_count=len(audio),
-            )
-
-    return best
+    ranked = find_all_folders(responses, query, artist, album, profile)
+    return ranked[0] if ranked else None
 
 
 def find_all_folders(responses: list, query: str = "",
@@ -720,7 +714,7 @@ def find_all_folders(responses: list, query: str = "",
                 file_count=len(audio),
             ))
 
-    return sorted(results, key=lambda r: r.score, reverse=True)
+    return _fragments_last(results, album_tokens, artist_tokens)
 
 
 # ── Download queueing ─────────────────────────────────────────────────────────
@@ -775,29 +769,68 @@ def expand_folder(folder: FolderResult) -> FolderResult:
         return folder
     log(f"Expanded {folder.username}:{folder.directory} from "
         f"{len(folder.files)} search match(es) to {len(full)} file(s)")
-    return replace(folder, files=full, file_count=len(full))
+    return replace(folder, files=full, file_count=len(full), search_hits=len(folder.files))
+
+
+# Up to this many files, trust the folder: a wrong pick is one album at worst.
+_PLAUSIBLE_ANY_NAME = 30
+
+
+def folder_problem(folder: FolderResult, artist: str, album: str,
+                   profile: QualityProfile = MUSIC) -> str:
+    """Why this folder is not the requested release, or ''. Call after
+    expand_folder: a single stray match can sit inside a peer's "New Music" dump,
+    and expanding that queued 1,668 files for one track on 2026-12-17."""
+    n = folder.file_count
+    if n > profile.max_files:
+        return f"{n} files, too many for one release"
+    if n <= _PLAUSIBLE_ANY_NAME:
+        return ""
+    parts = PureWindowsPath(folder.directory).parts
+    near = set().union(*(_tokens(p, keep_numbers=True) for p in parts[-2:])) if parts else set()
+    album_t, artist_t = _tokens(album, keep_numbers=True), _tokens(artist)
+    if (album_t or artist_t) and not near & (album_t | artist_t):
+        return f"{n} files in a folder named after neither the artist nor the album"
+    if folder.search_hits and folder.search_hits * 10 < n and not near & artist_t:
+        return f"only {folder.search_hits} of {n} files match the request"
+    return ""
+
+
+def _was_accepted(folder: FolderResult) -> Optional[bool]:
+    """Does slskd hold unfinished transfers for this folder? None = can't tell."""
+    try:
+        data = api_get("/api/v0/transfers/downloads")
+    except Exception:
+        return None
+    states = slskdq._dir_file_states(data, folder.username, folder.directory)
+    return any(slskdq._is_live_state(s) for s in states)
 
 
 def queue_download(folder: FolderResult) -> bool:
+    """POST the folder to slskd. True means slskd has it.
+
+    slskd keeps working after our side stops waiting, so a timeout is not a
+    refusal. Reporting it as one dropped the ledger row and left the transfers
+    running with nothing tracking them. When it can't be checked, say True: a
+    tracked row expires by itself, an untracked transfer does not."""
     payload = [{"filename": f["filename"], "size": f.get("size", 0)} for f in folder.files]
     try:
-        api_post(f"/api/v0/transfers/downloads/{urllib.parse.quote(folder.username, safe='')}", payload)
+        api_post(f"/api/v0/transfers/downloads/{urllib.parse.quote(folder.username, safe='')}",
+                 payload, timeout=max(30, len(payload) // 4))
         return True
     except Exception as e:
+        timed_out = isinstance(e, TimeoutError) or "timed out" in str(e)
+        if timed_out and _was_accepted(folder) is not False:
+            log(f"Queue request to {folder.username} timed out but slskd took it — tracking it", "WARN")
+            return True
         log(f"Queue failed ({folder.username}): {e}", "WARN")
         return False
+
+
 def pending_download_count() -> int:
-    """Count transfers that are queued or actively downloading."""
+    """Transfers counting against the capacity cap (see slskdq.count_pending)."""
     try:
-        data = api_get("/api/v0/transfers/downloads")
-        count = 0
-        for user_data in data:
-            for d in user_data.get("directories", []):
-                for f in d.get("files", []):
-                    state = f.get("state", "")
-                    if any(s in state for s in ("Queued", "InProgress", "Requested", "Initializing")):
-                        count += 1
-        return count
+        return slskdq.count_pending(api_get("/api/v0/transfers/downloads"))
     except Exception as e:
         log(f"Transfer status unavailable; treating queue as full: {e}", "WARN")
         return MAX_PENDING_DL
@@ -846,6 +879,10 @@ def main():
     do_report = "--report"  in sys.argv
 
     setup_logging()
+    if not (dry_run or do_stats or do_report or cfg.ALLOW_AUTONOMOUS_ACQUISITION):
+        log("bulk recovery is off — it downloads albums nobody asked for one by one. "
+            "Set ALLOW_AUTONOMOUS_ACQUISITION=1 for a deliberate run, or use --dry-run.")
+        return 0
 
     albums   = parse_lost_albums(LOST_ALBUMS_FILE)
     progress = {} if do_reset else load_progress()
@@ -971,7 +1008,7 @@ def main():
             d = slskdq.enqueue(artist, album, source='recover',
                                post=lambda: queue_download(best),
                                username=best.username, remote_dir=best.directory,
-                               file_count=best.file_count)
+                               file_count=best.file_count, max_files=MUSIC.max_files)
             if d.admitted:
                 log(f"  queued {best.file_count} files from {best.username}")
                 progress[key] = {"status": "queued", "label": label,
