@@ -248,6 +248,50 @@ class TestCompleteCopyWins(unittest.TestCase):
         self.assertEqual(self._best(album, self._resp('deluxe', r'x\Introspekt\Mutant Transmissions', 22, 600_000)), 'album')
 
 
+class TestOtherRelease(_DB):
+    WRONG = ((r'x\Bon Iver \u200e- 22, A Million (2016) (Vinyl 24bit-192kHz) (FLAC)', 'Bon Iver', 'Bon Iver'),
+             (r'Music\Burial\Burial - Unholy Sedition', 'Burial', 'Burial'),
+             (r'music\Genesis\(1974) The Lamb Lies Down on Broadway [FLAC]', 'Lamb', 'Lamb'),
+             (r'music\Olivia Dean\The Art of Loving (2025)', 'Loving', 'LOVING'),
+             (r'music\Conducta - The Kiwi Sound (2020)', 'Conducta', "Steezing (feat. Coco & J'Danna)"))
+    RIGHT = ((r'music\Bon Iver\Bon Iver - Bon Iver (2011) [FLAC]', 'Bon Iver', 'Bon Iver'),
+             (r'music\Interpol\2014 - Interpol', 'Interpol', 'Interpol'),
+             (r'music\Joyce Manor\S-T', 'Joyce Manor', 'Joyce Manor'),
+             (r'music\Burial\Kindred EP', 'Burial', 'Kindred EP'),
+             (r'music\Jeromes Dream - Completed\CD1', 'Jeromes Dream', 'Completed'),
+             (r'music\Yoshimura\Green', '\u5409\u6751\u5f18', 'Green'),
+             (r'music\Akino Arai\Sora no Niwa', '\u65b0\u5c45\u662d\u4e43', '\u305d\u3089\u306e\u5ead'))
+
+    def test_wrong_and_right_folders(self):
+        for case in self.WRONG:
+            self.assertTrue(recover.other_release(*case), case)
+        for case in self.RIGHT:
+            self.assertEqual(recover.other_release(*case), '', case)
+
+    def test_request_searches_again_after_a_wrong_album(self):
+        item = {'artist': 'Burial', 'album': 'Burial', 'added_at': 1, 'last_queued': 2, 'kind': 'music'}
+        attempt = {'queued_at': 3, 'state': 'completed', 'username': 'u', 'remote_dir': r'x\Burial\Burial - Untrue'}
+        parked = {'burial - untrue': [(4, '')]}
+        self.assertEqual(W._retry_policy(item, attempt, parked, 10)[0], 'incomplete')
+        attempt['remote_dir'] = r'x\Burial\Burial (2006)'
+        self.assertNotEqual(W._retry_policy(item, attempt, {}, 10)[0], 'incomplete')
+
+    def test_wrong_album_is_held_at_import_and_right_one_is_not(self):
+        self.patch(RI.cfg, 'SCRATCH_ROOT', self.tmp)
+        inbox = self.tmp / 'inbox'
+        for name, artist, album in (('Burial - Untrue', 'Burial', 'Burial'), ('Kindred EP', 'Burial', 'Kindred EP')):
+            (inbox / name).mkdir(parents=True)
+            (inbox / name / '1.flac').write_bytes(b'x')
+            db.ledger_insert(f'ch:{album}', artist, album, 'wishlist', 'u', 'x\\' + name, 1)
+        (inbox / 'Dropped in by hand').mkdir()
+        self.patch(RI, 'log')
+        self.assertEqual(RI._hold_wrong_albums(inbox, 'r', 0, {'burial - untrue'}), [])   # still transferring
+        held = RI._hold_wrong_albums(inbox, 'r', 0)
+        self.assertEqual([h['folder'] for h in held], ['Burial - Untrue'])
+        self.assertTrue((self.tmp / '_parked' / 'r' / 'Burial - Untrue' / '1.flac').exists())
+        self.assertEqual(sorted(p.name for p in inbox.iterdir()), ['Dropped in by hand', 'Kindred EP'])
+
+
 class TestRetryCap(_DB):
     def test_gives_up_and_says_so_once(self):
         db.add_wishlist('GutterFunk', 'Gypsy Woman')

@@ -48,6 +48,7 @@ from . import config as cfg
 from . import db as pipeline_db
 from . import identity
 from . import reconcile
+from . import recover
 from . import wishlist_fulfillment
 
 LOG_FILE = str(cfg.LOG_DIR / "reconcile-import.log")
@@ -257,6 +258,30 @@ def _route_audiobooks(inbox: Path, min_age_min: int, busy=()) -> tuple[list[dict
     return routed, failed
 
 
+def _hold_wrong_albums(inbox: Path, run_id: str, min_age_min: int, busy=()) -> list[dict]:
+    """Park finished downloads whose folder is not the album that was requested,
+    so a wrong pick waits for review instead of entering the library."""
+    wanted = {}
+    for row in pipeline_db.ledger_recent(1000):
+        if row["source"] in ("telegram", "wishlist") and row["remote_dir"]:
+            wanted.setdefault(recover.PureWindowsPath(row["remote_dir"].replace("/", "\\")).name.casefold(), row)
+    held = []
+    for folder in sorted(p for p in inbox.iterdir() if p.is_dir()) if inbox.is_dir() else []:
+        row = wanted.get(folder.name.casefold())
+        if row is None or folder.name.casefold() in busy or not reconcile._settled(str(folder), min_age_min):
+            continue
+        why = recover.other_release(row["remote_dir"], row["artist"], row["album"])
+        dst = Path(str(cfg.SCRATCH_ROOT)) / "_parked" / run_id / folder.name
+        if not why or dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        folder.rename(dst)
+        log(f"[WRONG-ALBUM] held '{folder.name}' for request '{row['artist']} - {row['album']}': {why}")
+        held.append({"folder": folder.name, "artist": row["artist"], "album": row["album"],
+                     "reason": f"not the album you asked for: {why}"})
+    return held
+
+
 def _read_summary(run_id: str) -> dict:
     plan = Path(str(cfg.LOG_DIR)) / "reconcile" / run_id / "plan.json"
     try:
@@ -386,6 +411,8 @@ def main(argv=None) -> int:
     if routed:
         log(f"[AUDIOBOOK] routed {len(routed)} audiobook(s) out of the music pipeline")
 
+    wrong = _hold_wrong_albums(Path(str(cfg.INBOX_DIR)), run_id, min_age, busy)
+
     argv = ["--inbox", "--execute", "--min-age-min", str(min_age), "--run-id", run_id]
     for name in sorted(set(busy) | route_failed):
         # one token: folder names come from remote peers, and a name starting
@@ -401,6 +428,7 @@ def main(argv=None) -> int:
 
     summ = _read_summary(run_id)
     new, park = _apply_outcomes(summ, _journal_records(run_id))
+    park += len(wrong)
     dup = int(summ.get("DUPLICATE", 0))
     log(f"[SUMMARY] NEW={new} DUPLICATE={dup} PARK={park} (reconcile rc={rc})")
 
@@ -421,7 +449,7 @@ def main(argv=None) -> int:
         pipeline_db.push_notification(
             "reconcile_import", run_id,
             new=new, upgrade=0, duplicate=dup, park=park, run_id=run_id,
-            albums=_read_landed(run_id), parked=_read_parked(run_id),
+            albums=_read_landed(run_id), parked=_read_parked(run_id) + wrong,
             plex_ok=plex_ok,
         )
 

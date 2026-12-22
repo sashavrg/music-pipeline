@@ -772,6 +772,30 @@ def expand_folder(folder: FolderResult) -> FolderResult:
     return replace(folder, files=full, file_count=len(full), search_hits=len(folder.files))
 
 
+_BRACKETED_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}")
+
+
+def other_release(directory: str, artist: str, album: str) -> str:
+    """Why the folder's own name says it is a different release, or ''.
+
+    Every album by a band matches its self-titled one ("Bon Iver - 22, A Million"
+    has all the words of "Bon Iver - Bon Iver"), so there the folder may name
+    nothing else. Otherwise it must share a word with the album title; names in
+    another script are not judged, since folders are often translated."""
+    parts = PureWindowsPath(directory.replace("/", "\\")).parts
+    album_t, artist_t = _tokens(album, keep_numbers=True), _tokens(artist, keep_numbers=True)
+    if not parts or not album_t:
+        return ""
+    if album_t <= artist_t:
+        extra = _tokens(_BRACKETED_RE.sub(" ", parts[-1]), keep_numbers=True) - artist_t
+        extra = {t for t in extra if not re.fullmatch(r"(19|20)\d\d", t)} - {"st", "s", "t", "self", "titled"}
+        return f"the folder is '{parts[-1]}', not the self-titled album" if extra else ""
+    near = set().union(*(_tokens(p, keep_numbers=True) for p in parts[-2:]))
+    if all(t.isascii() for t in album_t | artist_t | near) and not album_t & near:
+        return f"the folder '{parts[-1]}' does not mention '{album}'"
+    return ""
+
+
 # Up to this many files, trust the folder: a wrong pick is one album at worst.
 _PLAUSIBLE_ANY_NAME = 30
 
@@ -784,6 +808,9 @@ def folder_problem(folder: FolderResult, artist: str, album: str,
     n = folder.file_count
     if n > profile.max_files:
         return f"{n} files, too many for one release"
+    other = other_release(folder.directory, artist, album) if profile is MUSIC else ""
+    if other:
+        return other
     if n <= _PLAUSIBLE_ANY_NAME:
         return ""
     parts = PureWindowsPath(folder.directory).parts

@@ -76,6 +76,10 @@ def _retry_policy(item, attempt, parked, now):
         if state in pipeline_db.LEDGER_LIVE_STATES:
             return "wait", state
 
+        if (item.get("kind") or "music") == "music" and recover.other_release(
+                attempt["remote_dir"] or "", item["artist"], item["album"]):
+            return "incomplete", "last download was a different album"   # look elsewhere
+
         folder = PureWindowsPath(attempt["remote_dir"] or "").name.casefold()
         reasons = [reason for run_at, reason in parked.get(folder, ())
                    if run_at >= attempt["queued_at"]]
